@@ -1,5 +1,5 @@
 ﻿param(
-    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze,
+    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze, [switch]$CheckUpdate, [switch]$InstallUpdate,
     [switch]$NoMemory, [switch]$EmptyWorkingSets, [switch]$FlushModified,
     [switch]$PreviewTemp, [switch]$CleanTemp,
     [ValidateRange(7,3650)][int]$TempAgeDays = 7,
@@ -182,6 +182,39 @@ function Get-RAMInfo {
     } catch { return $null }
 }
 
+
+function Get-ReadOnlyHardware {
+    try {
+        $modules = @(Get-CimInstance Win32_PhysicalMemory -Property Capacity,SMBIOSMemoryType,ConfiguredClockSpeed -OperationTimeoutSec 5 -ErrorAction Stop)
+        if ($modules.Count -eq 0) { return $null }
+        $types = @{ 20='DDR';21='DDR2';24='DDR3';26='DDR4';27='LPDDR';28='LPDDR2';29='LPDDR3';30='LPDDR4';34='DDR5';35='LPDDR5' }
+        $rows = foreach ($m in $modules) {
+            if ($m.Capacity -gt 0) {
+                $kind = if ($types.ContainsKey([int]$m.SMBIOSMemoryType)) { $types[[int]$m.SMBIOSMemoryType] } else { 'Tür bilinmiyor' }
+                $speed = if ($m.ConfiguredClockSpeed -gt 0) { "$($m.ConfiguredClockSpeed) MT/s" } else { 'Hız bilinmiyor' }
+                "$([Math]::Round($m.Capacity / 1GB,1)) GB $kind ($speed)"
+            }
+        }
+        return @($rows)
+    } catch { return $null }
+}
+
+function Get-TopPrivateBytes {
+    $totals = @{}
+    try {
+        foreach ($process in [Diagnostics.Process]::GetProcesses()) {
+            try {
+                $name = $process.ProcessName
+                $bytes = $process.PrivateMemorySize64
+                if ($name -and $bytes -gt 0 -and $name -notin @('Idle','System','Memory Compression','Registry','Secure System')) {
+                    $totals[$name] = [double]$totals[$name] + $bytes
+                }
+            } catch {} finally { $process.Dispose() }
+        }
+        return @($totals.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3)
+    } catch { return @() }
+}
+
 function Write-MemoryAnalysis {
     param($Info)
     Write-Host ''
@@ -215,7 +248,16 @@ function Write-MemoryAnalysis {
     }
     Write-Host '  Tek örnek kesin tanı değildir; takılma ve sürekli baskı ayrıca incelenmelidir.' -ForegroundColor DarkGray
     Write-Host '  Önbelleği boşaltmak performansı düşürebilir; commit sorununu çözmez.' -ForegroundColor DarkGray
+    $hardware = @(Get-ReadOnlyHardware)
+    if ($hardware -and $hardware.Count -gt 0) { Write-Host "  RAM modülleri: $($hardware -join ' + ')" }
+    else { Write-Host '  RAM modülü bilgisi alınamadı.' -ForegroundColor DarkGray }
+    $top = @(Get-TopPrivateBytes)
+    if ($top.Count -gt 0) {
+        Write-Host '  En yüksek özel bellekli işlemler (commit; fiziksel RAM değildir):' -ForegroundColor Cyan
+        foreach ($row in $top) { Write-Host ("    {0}: {1} MB" -f $row.Key,[Math]::Round($row.Value / 1MB)) }
+    }
     Write-Host '  İsteğe bağlı bakım: RAM_Temizle.bat --clean'
+    Write-Host '  Sürüm kontrolü: RAM_Temizle.bat --check-update'
     Write-Host ''
 }
 
@@ -226,28 +268,206 @@ function Write-RAMInfo {
     Write-Host "  $Label : [$('#' * $filled)$('-' * (20 - $filled))] $($Info.Percent)% ($($Info.FreeMB) MB kullanılabilir / $($Info.TotalMB) MB)" -ForegroundColor Cyan
 }
 
-function Invoke-UpdateNotice {
+
+function Test-ReleaseUri {
+    param([uri]$Uri, [switch]$Asset)
+    if (-not $Uri.IsAbsoluteUri -or $Uri.Scheme -cne 'https' -or $Uri.Port -ne 443 -or $Uri.UserInfo) { return $false }
+    if ($Asset) { return $Uri.Host -in @('github.com','release-assets.githubusercontent.com','objects.githubusercontent.com') }
+    return $Uri.Host -eq 'api.github.com'
+}
+
+function Read-LimitedStream {
+    param([IO.Stream]$Stream, [int]$Limit)
+    $memory = New-Object IO.MemoryStream
     try {
-        $oldProtocol = [Net.ServicePointManager]::SecurityProtocol
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-            $request = [Net.HttpWebRequest]::Create('https://api.github.com/repos/brsbrkctn/RAMCleaner/releases/latest')
-            $request.UserAgent = 'RAMCleaner-UpdateNotice'
+        $buffer = New-Object byte[] 8192
+        while (($count = $Stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+            if ($memory.Length + $count -gt $Limit) { throw 'Response exceeds size limit.' }
+            $memory.Write($buffer,0,$count)
+        }
+        return ,$memory.ToArray()
+    } finally { $memory.Dispose() }
+}
+
+function Get-TrustedResponse {
+    param([uri]$Uri,[int]$Limit,[switch]$Asset)
+    $original = [Net.ServicePointManager]::SecurityProtocol
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        for ($redirect = 0; $redirect -le 4; $redirect++) {
+            if (-not (Test-ReleaseUri $Uri -Asset:$Asset)) { throw 'Untrusted update URL.' }
+            $request = [Net.HttpWebRequest]::Create($Uri)
+            $request.UserAgent = 'RAMCleaner-VerifiedUpdater'
             $request.AllowAutoRedirect = $false
-            $request.Timeout = 2000
-            $request.ReadWriteTimeout = 2000
+            $request.Timeout = 7000
+            $request.ReadWriteTimeout = 7000
             $response = $request.GetResponse()
             try {
-                $reader = New-Object IO.StreamReader($response.GetResponseStream())
-                try { $release = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }
-                finally { $reader.Dispose() }
+                if ([int]$response.StatusCode -in @(301,302,303,307,308)) {
+                    if (-not $Asset -or -not $response.Headers['Location']) { throw 'Unexpected update redirect.' }
+                    $Uri = [uri]::new($Uri,$response.Headers['Location'])
+                    continue
+                }
+                if ([int]$response.StatusCode -ne 200 -or $response.ContentLength -gt $Limit) { throw 'Invalid update response.' }
+                $stream = $response.GetResponseStream()
+                try { return ,(Read-LimitedStream $stream $Limit) }
+                finally { $stream.Dispose() }
             } finally { $response.Dispose() }
-        } finally { [Net.ServicePointManager]::SecurityProtocol = $oldProtocol }
-        if ([version]($release.tag_name -replace '^[vV]','') -gt [version]$Version) {
-            Write-Host "  [i] Yeni sürüm var: $($release.tag_name). Elle indirin:" -ForegroundColor Yellow
-            Write-Host '      https://github.com/brsbrkctn/RAMCleaner/releases'
-        } else { Write-Host '  [i] Daha yeni bir sürüm bulunamadı.' -ForegroundColor DarkGray }
-    } catch { Write-Host '  [i] Sürüm denetimi yapılamadı; dosyalar değiştirilmedi.' -ForegroundColor DarkGray }
+        }
+        throw 'Too many update redirects.'
+    } finally { [Net.ServicePointManager]::SecurityProtocol = $original }
+}
+
+function Get-UpdateError {
+    param($ErrorRecord)
+    $exception = $ErrorRecord.Exception
+    while ($exception.InnerException -and $exception -isnot [Net.WebException]) { $exception = $exception.InnerException }
+    $status = if ($exception -is [Net.WebException] -and $exception.Response) { [int]$exception.Response.StatusCode } else { 0 }
+    if ($status -eq 403 -or $status -eq 429) { return @{ Text = "GitHub erişim/hız sınırı (HTTP $status); sonra yeniden deneyin."; Retry = $false } }
+    if ($status -ge 500) { return @{ Text = "GitHub sunucu hatası (HTTP $status)."; Retry = $true } }
+    if ($status -gt 0) { return @{ Text = "GitHub yanıtı HTTP $status."; Retry = $false } }
+    if ($exception -is [Net.WebException]) {
+        $retry = $exception.Status -in @([Net.WebExceptionStatus]::Timeout,[Net.WebExceptionStatus]::ConnectFailure,[Net.WebExceptionStatus]::NameResolutionFailure,[Net.WebExceptionStatus]::ReceiveFailure)
+        return @{ Text = "Bağlantı hatası: $($exception.Status)."; Retry = $retry }
+    }
+    return @{ Text = $exception.Message; Retry = $false }
+}
+
+function Invoke-UpdateFetch {
+    param([uri]$Uri,[int]$Limit,[switch]$Asset,[scriptblock]$Fetch = { param($u,$l,$a) Get-TrustedResponse $u $l -Asset:$a })
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        try { return ,(& $Fetch $Uri $Limit ([bool]$Asset)) }
+        catch {
+            $failure = Get-UpdateError $_
+            if (-not $failure.Retry -or $attempt -eq 1) { throw $failure.Text }
+            Start-Sleep -Milliseconds 600
+        }
+    }
+}
+
+function Get-ReleasePackage {
+    param($Release,[version]$CurrentVersion)
+    if ($null -eq $Release -or $Release.draft -ne $false -or $Release.prerelease -ne $false -or
+        [string]$Release.tag_name -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Kararlı sürüm metadata doğrulanamadı.' }
+    $tag = [string]$Release.tag_name
+    $remote = [version]$tag.Substring(1)
+    if ($remote -le $CurrentVersion) { return $null }
+    $name = "RAMCleaner-$tag.zip"
+    $assets = @($Release.assets | Where-Object { $_.name -ceq $name })
+    if ($assets.Count -ne 1) { throw 'Beklenen sürüm ZIP dosyası bulunamadı.' }
+    $asset = $assets[0]
+    $expected = "https://github.com/brsbrkctn/RAMCleaner/releases/download/$tag/$name"
+    if ([string]$asset.browser_download_url -cne $expected -or [string]$asset.digest -cnotmatch '^sha256:[0-9a-fA-F]{64}$' -or
+        [long]$asset.size -le 0 -or [long]$asset.size -gt 5MB -or $asset.state -ne 'uploaded') { throw 'ZIP adresi, boyutu veya SHA-256 doğrulanamadı.' }
+    return @{ Tag = $tag; Version = $remote; Url = $expected; Size = [int]$asset.size; Hash = $asset.digest.Substring(7).ToUpperInvariant() }
+}
+
+function Get-LatestRelease {
+    $raw = Invoke-UpdateFetch 'https://api.github.com/repos/brsbrkctn/RAMCleaner/releases/latest' 512KB
+    $release = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json -ErrorAction Stop
+    return Get-ReleasePackage $release ([version]$Version)
+}
+
+function Get-ByteHash {
+    param([byte[]]$Bytes)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-','') }
+    finally { $sha.Dispose() }
+}
+
+function Read-VerifiedPackage {
+    param([byte[]]$Bytes,$Package)
+    if ($Bytes.Length -ne $Package.Size -or (Get-ByteHash $Bytes) -cne $Package.Hash) { throw 'ZIP boyutu/SHA-256 eşleşmiyor.' }
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    $names = @('ClearMemory.ps1','RAM_Temizle.bat','CreateDesktopShortcut.bat','OtoTemizle_Kur.bat','OtoTemizle_Kaldir.bat','README.md','CHANGELOG.md','LICENSE')
+    $files = @{}
+    $memory = New-Object IO.MemoryStream(,$Bytes)
+    try {
+        $zip = New-Object IO.Compression.ZipArchive($memory,[IO.Compression.ZipArchiveMode]::Read,$true)
+        try {
+            if ($zip.Entries.Count -ne $names.Count) { throw 'Beklenmeyen ZIP dosya sayısı.' }
+            $total = 0L
+            foreach ($entry in $zip.Entries) {
+                if ($entry.FullName -cnotin $names -or $files.ContainsKey($entry.FullName) -or $entry.Length -lt 0 -or $entry.Length -gt 1MB) {
+                    throw 'ZIP içeriği güvenli dosya listesine uymuyor.'
+                }
+                $total += $entry.Length
+                if ($total -gt 5MB) { throw 'ZIP açılmış boyutu sınırı aşıyor.' }
+                $stream = $entry.Open()
+                try { $file = Read-LimitedStream $stream 1MB }
+                finally { $stream.Dispose() }
+                if ($file.Length -ne $entry.Length) { throw 'ZIP dosya uzunluğu eşleşmiyor.' }
+                $files[$entry.FullName] = $file
+            }
+        } finally { $zip.Dispose() }
+    } finally { $memory.Dispose() }
+    $script = [byte[]]$files['ClearMemory.ps1']
+    if ($script.Length -lt 4 -or $script[0] -ne 239 -or $script[1] -ne 187 -or $script[2] -ne 191) { throw 'PowerShell UTF-8 BOM eksik.' }
+    $expected = '(?m)^\$Version\s*=\s*''' + [regex]::Escape($Package.Version.ToString()) + '''\s*$'
+    if ([Text.Encoding]::UTF8.GetString($script) -notmatch $expected) { throw 'ZIP içindeki sürüm metadata ile eşleşmiyor.' }
+    return $files
+}
+
+function Install-VerifiedPackage {
+    param([byte[]]$Bytes,$Package,[string]$Root,[scriptblock]$WriteFile = { param($p,$b) [IO.File]::WriteAllBytes($p,$b) })
+    $files = Read-VerifiedPackage $Bytes $Package
+    if ($Package.Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Geçersiz sürüm klasörü.' }
+    $rootFull = [IO.Path]::GetFullPath($Root)
+    $parent = [IO.Directory]::GetParent($rootFull).FullName
+    Assert-NoReparsePath $parent
+    [IO.Directory]::CreateDirectory($rootFull) | Out-Null
+    Assert-NoReparsePath $rootFull
+    $target = Join-Path $rootFull $Package.Tag
+    if (Test-Path -LiteralPath $target) { throw 'Sürüm klasörü zaten var; mevcut dosyalar korunuyor.' }
+    $stage = Join-Path $rootFull ('.staging-' + [guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    try {
+        Assert-NoReparsePath $stage
+        foreach ($name in $files.Keys) {
+            $path = Join-Path $stage $name
+            if (Test-Path -LiteralPath $path) { throw 'Geçici dosya zaten var.' }
+            Assert-NoReparsePath $stage
+            & $WriteFile $path $files[$name]
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne (Get-ByteHash $files[$name])) { throw 'Hazırlanan dosya doğrulaması başarısız.' }
+        }
+        Assert-NoReparsePath $stage
+        Assert-NoReparsePath $rootFull
+        [IO.Directory]::Move($stage,$target)
+        return $target
+    } catch {
+        # An incomplete staging directory is never activated; do not delete unexpected files.
+        throw ('Kurulum tamamlanmadı; eski sürüm korunuyor. ' + $_.Exception.Message)
+    }
+}
+
+function Invoke-UpdateNotice {
+    try {
+        $package = Get-LatestRelease
+        if ($package) {
+            Write-Host "  [i] Yeni sürüm: $($package.Tag). Güncelleme için menüde 3'ü seçin." -ForegroundColor Yellow
+        } else { Write-Host '  [OK] Daha yeni kararlı sürüm yok.' -ForegroundColor Green }
+        return $true
+    } catch {
+        Write-Host "  [!] Sürüm denetimi: $($_.Exception.Message)" -ForegroundColor Yellow
+        return $false
+    }
+}
+
+function Invoke-ManagedUpdate {
+    if (Test-Admin) { throw 'Güncelleme için normal (yönetici olmayan) pencere kullanın.' }
+    $package = Get-LatestRelease
+    if ($null -eq $package) { Write-Host '  [OK] Daha yeni kararlı sürüm yok.' -ForegroundColor Green; return }
+    Write-Host "  $($package.Tag) doğrulanıyor. Var olan dosyalarınız değiştirilmeyecek."
+    $raw = Invoke-UpdateFetch $package.Url $package.Size -Asset
+    $base = [Environment]::GetFolderPath('LocalApplicationData')
+    Assert-NoReparsePath $base
+    $managed = Join-Path $base 'RAMCleaner'
+    [IO.Directory]::CreateDirectory($managed) | Out-Null
+    Assert-NoReparsePath $managed
+    $target = Install-VerifiedPackage $raw $package (Join-Path $managed 'versions')
+    Write-Host "  [OK] Yeni sürüm hazır: $target" -ForegroundColor Green
+    Write-Host '  Bu klasördeki RAM_Temizle.bat dosyasını kendiniz açabilirsiniz.'
+    Write-Host '  Eski sürüm ve kısayollar korunmuştur; otomatik çalıştırma yapılmadı.'
 }
 
 function Assert-NoReparsePath {
@@ -329,6 +549,16 @@ function Test-Admin {
 }
 
 if ($FunctionsOnly) { return }
+if ($CheckUpdate -or $InstallUpdate) {
+    if (($CheckUpdate -and $InstallUpdate) -or $Analyze -or $Silent -or $SkipUpdate -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) {
+        Write-Error 'Update cannot be combined with analysis or maintenance options.'
+        exit 2
+    }
+    if ($DryRun) { Write-Output 'DRY RUN: Verified update (no changes)'; exit 0 }
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    if ($CheckUpdate) { if (Invoke-UpdateNotice) { exit 0 } else { exit 1 } }
+    try { Invoke-ManagedUpdate; exit 0 } catch { Write-Host "  [!] $($_.Exception.Message)" -ForegroundColor Yellow; exit 1 }
+}
 if ($Analyze) {
     if ($Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) {
         Write-Error 'Analyze cannot be combined with maintenance options.'
@@ -381,7 +611,7 @@ if (-not $Silent) {
     Write-Host ""
 }
 
-if (-not $Silent -and -not $SkipUpdate) { Invoke-UpdateNotice }
+if (-not $Silent -and -not $SkipUpdate) { [void](Invoke-UpdateNotice) }
 $ramBefore = Get-RAMInfo
 if (-not $Silent) { Write-RAMInfo 'Önce' $ramBefore }
 $success = $true

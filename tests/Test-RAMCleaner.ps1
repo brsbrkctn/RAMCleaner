@@ -51,11 +51,98 @@ Add-Type -TypeDefinition $sourceCleaner -ErrorAction Stop
 Add-Type -TypeDefinition $sourceFont -ErrorAction Stop
 # Do not invoke native memory functions, DNS, clipboard or register a task.
 
+
+Add-Type -AssemblyName System.IO.Compression
+function New-TestPackageBytes {
+    param([switch]$Traversal,[string]$ScriptVersion='9.9.0')
+    $names=@('ClearMemory.ps1','RAM_Temizle.bat','CreateDesktopShortcut.bat','OtoTemizle_Kur.bat','OtoTemizle_Kaldir.bat','README.md','CHANGELOG.md','LICENSE')
+    if($Traversal){$names[7]='../LICENSE'}
+    $memory=New-Object IO.MemoryStream
+    try {
+        $archive=New-Object IO.Compression.ZipArchive($memory,[IO.Compression.ZipArchiveMode]::Create,$true)
+        try {
+            foreach($name in $names) {
+                $entry=$archive.CreateEntry($name)
+                $stream=$entry.Open()
+                try {
+                    $bytes=if($name -eq 'ClearMemory.ps1'){[byte[]](@(239,187,191)+[Text.Encoding]::UTF8.GetBytes(('param()'+[char]10+'$Version = '+[char]39+$ScriptVersion+[char]39+[char]10)))}else{[Text.Encoding]::UTF8.GetBytes('test fixture')}
+                    $stream.Write($bytes,0,$bytes.Length)
+                }finally{$stream.Dispose()}
+            }
+        }finally{$archive.Dispose()}
+        return ,$memory.ToArray()
+    }finally{$memory.Dispose()}
+}
+$packageBytes=New-TestPackageBytes
+$releaseMock=@{draft=$false;prerelease=$false;tag_name='v9.9.0';assets=@(@{name='RAMCleaner-v9.9.0.zip';browser_download_url='https://github.com/brsbrkctn/RAMCleaner/releases/download/v9.9.0/RAMCleaner-v9.9.0.zip';digest=('sha256:'+(Get-ByteHash $packageBytes));size=$packageBytes.Length;state='uploaded'})}
+$package=Get-ReleasePackage $releaseMock ([version]'1.7.0')
+Assert ($package.Tag -eq 'v9.9.0') 'new stable release selected'
+Assert ($null -eq (Get-ReleasePackage $releaseMock ([version]'9.9.0'))) 'same release no-op'
+Assert ($null -eq (Get-ReleasePackage $releaseMock ([version]'10.0.0'))) 'older release no-op'
+$releaseMock.prerelease=$true
+Assert-Throws { Get-ReleasePackage $releaseMock ([version]'1.7.0') } 'prerelease rejected'
+$releaseMock.prerelease=$false
+$digest=$releaseMock.assets[0].digest
+$releaseMock.assets[0].digest=''
+Assert-Throws { Get-ReleasePackage $releaseMock ([version]'1.7.0') } 'missing digest rejected'
+$releaseMock.assets[0].digest=$digest
+Assert (Test-ReleaseUri 'https://api.github.com/repos/brsbrkctn/RAMCleaner/releases/latest') 'official metadata URL'
+Assert (-not (Test-ReleaseUri 'https://evil.example/file.zip' -Asset)) 'untrusted asset host'
+Assert (-not (Test-ReleaseUri 'http://github.com/file.zip' -Asset)) 'non-TLS rejected'
+Assert (-not (Test-ReleaseUri 'https://github.com@evil.example/file.zip' -Asset)) 'userinfo rejected'
+Assert ((Read-VerifiedPackage $packageBytes $package).Count -eq 8) 'verified ZIP accepted'
+$bad=$package.Clone();$bad.Hash='0'*64
+Assert-Throws { Read-VerifiedPackage $packageBytes $bad } 'checksum mismatch rejected'
+$badBytes=New-TestPackageBytes -Traversal
+$bad=$package.Clone();$bad.Size=$badBytes.Length;$bad.Hash=Get-ByteHash $badBytes
+Assert-Throws { Read-VerifiedPackage $badBytes $bad } 'ZIP traversal rejected'
+$badBytes=New-TestPackageBytes -ScriptVersion '9.8.0'
+$bad=$package.Clone();$bad.Size=$badBytes.Length;$bad.Hash=Get-ByteHash $badBytes
+Assert-Throws { Read-VerifiedPackage $badBytes $bad } 'script version mismatch rejected'
+$script:attempt=0
+$fetched=Invoke-UpdateFetch 'https://api.github.com/test' 100 -Fetch {param($u,$l,$a) $script:attempt++; if($script:attempt -eq 1){throw [Net.WebException]::new('timeout',[Net.WebExceptionStatus]::Timeout)}; return ,([byte[]](1,2,3))}
+Assert ($script:attempt -eq 2 -and $fetched.Length -eq 3) 'timeout retried once then success'
+$script:attempt=0
+Assert-Throws { Invoke-UpdateFetch 'https://api.github.com/test' 100 -Fetch {param($u,$l,$a) $script:attempt++; throw [Net.WebException]::new('timeout',[Net.WebExceptionStatus]::Timeout)} } 'persistent timeout reported'
+Assert ($script:attempt -eq 2) 'retry bounded'
+
+Add-Type -TypeDefinition @'
+using System.Net;
+public sealed class UpdateTestResponse : WebResponse {
+    public int StatusCode { get; set; }
+}
+'@
+$script:attempt=0
+$forbidden=New-Object UpdateTestResponse
+$forbidden.StatusCode=403
+$failure=New-Object Net.WebException('rate-limited',$null,[Net.WebExceptionStatus]::ProtocolError,$forbidden)
+try {
+    $null=Invoke-UpdateFetch 'https://api.github.com/test' 100 -Fetch {param($u,$l,$a) $script:attempt++; throw $failure}
+    throw 'Expected rejection'
+} catch {
+    Assert ($_.Exception.Message -match '403') 'HTTP 403 explained'
+}
+Assert ($script:attempt -eq 1) 'rate limit does not retry aggressively'
+
+
 $fixture=Join-Path ([IO.Path]::GetTempPath()) ('RAMCleaner test '+[guid]::NewGuid())
 New-Item -ItemType Directory -Path $fixture | Out-Null
 $lock=$null
 $junction=Join-Path $fixture 'junction'
 try {
+    $managed=Join-Path $fixture 'managed'
+    [IO.Directory]::CreateDirectory($managed)|Out-Null
+    $prior=Join-Path $managed 'v1.7.0'
+    [IO.Directory]::CreateDirectory($prior)|Out-Null
+    $marker=Join-Path $prior 'preserve.txt'
+    [IO.File]::WriteAllText($marker,'preserve')
+    Assert-Throws { Install-VerifiedPackage $packageBytes $package $managed -WriteFile {param($p,$b) throw 'simulated disk error'} } 'failed staging leaves old version intact'
+    Assert (([IO.File]::ReadAllText($marker) -eq 'preserve') -and -not(Test-Path -LiteralPath (Join-Path $managed 'v9.9.0'))) 'failed upgrade never activated'
+    $target=Install-VerifiedPackage $packageBytes $package $managed
+    Assert ((Get-ChildItem -LiteralPath $target -File).Count -eq 8) 'atomic install complete'
+    Assert ([IO.File]::ReadAllText($marker) -eq 'preserve') 'old installation preserved'
+    Assert-Throws { Install-VerifiedPackage $packageBytes $package $managed } 'existing version never overwritten'
+
     $old=Join-Path $fixture 'old [literal].tmp'
     $fresh=Join-Path $fixture 'fresh.tmp'
     $locked=Join-Path $fixture 'locked.tmp'
@@ -94,6 +181,13 @@ try {
     Assert ($LASTEXITCODE -eq 2) 'unknown BAT mode rejected'
     $output=& $launcher --analyze
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'RAMCleaner v1\.7\.0') 'real read-only analysis BAT entry point'
+    $output=& $launcher --check-update --dry-run
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Verified update') 'update check dry-run'
+    $output=& $launcher --install-update --dry-run
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Verified update') 'update install dry-run'
+    $output=& $launcher --install-update --clean --dry-run
+    Assert ($LASTEXITCODE -eq 2) 'update and clean modes conflict'
+
     $output=& $launcher --silent --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Standby') 'silent BAT dry-run'
     $q=[char]34
