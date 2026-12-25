@@ -1,17 +1,12 @@
 ﻿param(
-    [switch]$Silent,
-    [switch]$SkipUpdate
+    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun,
+    [switch]$NoMemory, [switch]$EmptyWorkingSets, [switch]$FlushModified,
+    [switch]$PreviewTemp, [switch]$CleanTemp,
+    [ValidateRange(7,3650)][int]$TempAgeDays = 7,
+    [switch]$FlushDns, [switch]$ClearClipboard, [switch]$FunctionsOnly
 )
+$Version = '1.6.0'
 
-$ConfirmPreference = 'None'
-$ErrorActionPreference = 'SilentlyContinue'
-
-# RAM and System Optimizer v1.5.1
-# Developed by Barış Berke Çetin
-
-# ============================================================
-# BÖLÜM 1: Console Background, Font, QuickEdit & Window Manager
-# ============================================================
 $sourceFont = @"
 using System;
 using System.Runtime.InteropServices;
@@ -69,29 +64,233 @@ public class ConsoleFontManager {
 }
 "@
 
-if (-not $Silent) {
-    try {
-        $Host.UI.RawUI.BackgroundColor = "Black"
-        $Host.UI.RawUI.ForegroundColor = "White"
-        Add-Type -TypeDefinition $sourceFont -ErrorAction Stop
-        [ConsoleFontManager]::SetBalancedFont()
-        [ConsoleFontManager]::DisableQuickEdit()
-    } catch {}
 
-    $Host.UI.RawUI.WindowTitle = "RAM ve Sistem Performans Optimizasyonu v1.5.1"
+$sourceCleaner = @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public class MemoryCleaner {
+    [DllImport("ntdll.dll")]
+    private static extern uint NtSetSystemInformation(int infoClass, ref int command, int length);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LookupPrivilegeValue(string system, string name, out long luid);
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct TOKEN_PRIVILEGES {
+        public int PrivilegeCount;
+        public long Luid;
+        public int Attributes;
+    }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr token, bool disable, ref TOKEN_PRIVILEGES state,
+        int bufferLength, out TOKEN_PRIVILEGES previous, out int returnLength);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr token, bool disable, ref TOKEN_PRIVILEGES state,
+        int bufferLength, IntPtr previous, IntPtr returnLength);
+
+    public static uint Execute(int command) {
+        if (command < 2 || command > 4) throw new ArgumentOutOfRangeException("command");
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0028, out token))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            TOKEN_PRIVILEGES state = new TOKEN_PRIVILEGES();
+            state.PrivilegeCount = 1;
+            state.Attributes = 2;
+            if (!LookupPrivilegeValue(null, "SeProfileSingleProcessPrivilege", out state.Luid))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            TOKEN_PRIVILEGES previous;
+            int returned;
+            bool ok = AdjustTokenPrivileges(token, false, ref state, Marshal.SizeOf(state), out previous, out returned);
+            int error = Marshal.GetLastWin32Error();
+            if (!ok || error != 0) throw new Win32Exception(error);
+            try {
+                return NtSetSystemInformation(80, ref command, 4);
+            } finally {
+                if (previous.PrivilegeCount != 0) {
+                    bool restored = AdjustTokenPrivileges(token, false, ref previous, 0, IntPtr.Zero, IntPtr.Zero);
+                    int restoreError = Marshal.GetLastWin32Error();
+                    if (!restored || restoreError != 0) throw new Win32Exception(restoreError);
+                }
+            }
+        } finally { CloseHandle(token); }
+    }
+}
+"@
+
+function Get-CleaningPlan {
+    param([switch]$NoMemory, [switch]$EmptyWorkingSets, [switch]$FlushModified,
+          [switch]$PreviewTemp, [switch]$CleanTemp, [switch]$FlushDns,
+          [switch]$ClearClipboard, [switch]$Silent)
+    if ($PreviewTemp -and $CleanTemp) { throw 'Choose only one of PreviewTemp and CleanTemp.' }
+    if ($Silent -and ($NoMemory -or $ClearClipboard -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $EmptyWorkingSets -or $FlushModified)) {
+        throw 'Silent mode permits standby-only maintenance.'
+    }
+    if ($NoMemory -and ($EmptyWorkingSets -or $FlushModified)) { throw 'NoMemory conflicts with memory options.' }
+    if ($CleanTemp -and (-not $NoMemory -or $FlushDns -or $ClearClipboard)) { throw 'CleanTemp requires NoMemory and no other maintenance.' }
+    if (-not $NoMemory) {
+        if ($EmptyWorkingSets) { 'WorkingSets' }
+        if ($FlushModified) { 'Modified' }
+        'Standby'
+    }
+    if ($PreviewTemp) { 'TempPreview' }
+    if ($CleanTemp) { 'TempClean' }
+    if ($FlushDns) { 'DNS' }
+    if ($ClearClipboard) { 'Clipboard' }
+}
+
+function Get-RAMInfo {
+    try {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+        if ($os.TotalVisibleMemorySize -le 0 -or $os.FreePhysicalMemory -lt 0 -or
+            $os.FreePhysicalMemory -gt $os.TotalVisibleMemorySize) { return $null }
+        $totalMB = [Math]::Round($os.TotalVisibleMemorySize / 1024)
+        $freeMB = [Math]::Round($os.FreePhysicalMemory / 1024)
+        return @{ TotalMB = $totalMB; FreeMB = $freeMB; Percent = [Math]::Round((1 - $freeMB / $totalMB) * 100) }
+    } catch { return $null }
+}
+
+function Write-RAMInfo {
+    param([string]$Label, $Info)
+    if ($null -eq $Info) { Write-Host "  $Label : Ölçüm alınamadı." -ForegroundColor Yellow; return }
+    $filled = [int][Math]::Round([Math]::Min(100,[Math]::Max(0,$Info.Percent)) / 100 * 20)
+    Write-Host "  $Label : [$('#' * $filled)$('-' * (20 - $filled))] $($Info.Percent)% ($($Info.FreeMB) MB kullanılabilir / $($Info.TotalMB) MB)" -ForegroundColor Cyan
+}
+
+function Invoke-UpdateNotice {
+    try {
+        $oldProtocol = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $request = [Net.HttpWebRequest]::Create('https://api.github.com/repos/brsbrkctn/RAMCleaner/releases/latest')
+            $request.UserAgent = 'RAMCleaner-UpdateNotice'
+            $request.AllowAutoRedirect = $false
+            $request.Timeout = 2000
+            $request.ReadWriteTimeout = 2000
+            $response = $request.GetResponse()
+            try {
+                $reader = New-Object IO.StreamReader($response.GetResponseStream())
+                try { $release = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop }
+                finally { $reader.Dispose() }
+            } finally { $response.Dispose() }
+        } finally { [Net.ServicePointManager]::SecurityProtocol = $oldProtocol }
+        if ([version]($release.tag_name -replace '^[vV]','') -gt [version]$Version) {
+            Write-Host "  [i] Yeni sürüm var: $($release.tag_name). Elle indirin:" -ForegroundColor Yellow
+            Write-Host '      https://github.com/brsbrkctn/RAMCleaner/releases'
+        } else { Write-Host '  [i] Daha yeni bir sürüm bulunamadı.' -ForegroundColor DarkGray }
+    } catch { Write-Host '  [i] Sürüm denetimi yapılamadı; dosyalar değiştirilmedi.' -ForegroundColor DarkGray }
+}
+
+function Assert-NoReparsePath {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer -or $item.PSProvider.Name -ne 'FileSystem') { throw 'Not a filesystem directory.' }
+    while ($null -ne $item) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse directory skipped.' }
+        $item = $item.Parent
+    }
+}
+
+function Get-UserTempRoot {
+    $actual = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    $expected = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp')).TrimEnd('\')
+    if ($actual -ne $expected) { throw 'Non-standard TEMP path skipped; only LocalAppData\Temp is supported.' }
+    return $actual
+}
+
+function Invoke-TempMaintenance {
+    param([Parameter(Mandatory=$true)][string]$Root,
+          [Parameter(Mandatory=$true)][datetime]$Cutoff, [switch]$Delete)
+    # Non-recursive: no directories, junction traversal or system temp.
+    Assert-NoReparsePath -Path $Root
+    $result = @{ Candidates = 0; CandidateBytes = [long]0; Deleted = 0; DeletedBytes = [long]0; Failed = 0 }
+    foreach ($file in @(Get-ChildItem -LiteralPath $Root -File -Force -ErrorAction Stop)) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        if ($file.LastWriteTimeUtc -gt $Cutoff) { continue }
+        $result.Candidates++
+        $result.CandidateBytes += $file.Length
+        if ($Delete) {
+            try {
+                Assert-NoReparsePath -Path $Root
+                $current = Get-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+                if ($current.PSIsContainer -or ($current.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $current.LastWriteTimeUtc -gt $Cutoff) { throw 'File changed since scan.' }
+                $length = $current.Length
+                Remove-Item -LiteralPath $current.FullName -ErrorAction Stop
+                $result.Deleted++
+                $result.DeletedBytes += $length
+            } catch { $result.Failed++ }
+        }
+    }
+    return $result
+}
+
+function Invoke-Step {
+    param([string]$Title,[scriptblock]$Action)
+    try {
+        $detail = & $Action
+        if (-not $Silent) { Write-Host "  [OK] $Title : $detail" -ForegroundColor Green }
+        return $true
+    } catch {
+        if (-not $Silent) { Write-Host "  [!] $Title : $($_.Exception.Message)" -ForegroundColor Yellow }
+        else { [Console]::Error.WriteLine("$Title : $($_.Exception.Message)") }
+        return $false
+    }
+}
+
+function Invoke-NativeMemory {
+    param([int]$Command)
+    if (-not ('MemoryCleaner' -as [type])) { Add-Type -TypeDefinition $sourceCleaner -ErrorAction Stop }
+    $status = [MemoryCleaner]::Execute($Command)
+    Confirm-NativeStatus $status
+}
+
+function Confirm-NativeStatus {
+    param([uint32]$Status)
+    if ($Status -ne 0) { throw ('Windows NTSTATUS 0x{0:X8}' -f $Status) }
+    return 'Windows işlemi kabul etti.'
+}
+
+function Test-Admin {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        return (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+}
+
+if ($FunctionsOnly) { return }
+try {
+    $plan = @(Get-CleaningPlan -NoMemory:$NoMemory -EmptyWorkingSets:$EmptyWorkingSets -FlushModified:$FlushModified -PreviewTemp:$PreviewTemp -CleanTemp:$CleanTemp -FlushDns:$FlushDns -ClearClipboard:$ClearClipboard -Silent:$Silent)
+} catch { Write-Error $_; exit 2 }
+
+if ($DryRun) {
+    Write-Output "DRY RUN: $($plan -join ', ')"
+    exit 0
+}
+# Never delete from a user-writable directory with elevated permissions.
+if ($CleanTemp -and (Test-Admin)) {
+    Write-Error 'Use CleanTemp with NoMemory in a normal, non-administrator PowerShell window.'
+    exit 2
 }
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-
 if (-not $Silent) {
-    Clear-Host
-}
-
-# ============================================================
-# BÖLÜM 2: ASCII Art Banner & Başlık (RAM CLEANER)
-# ============================================================
-if (-not $Silent) {
+    try {
+        $Host.UI.RawUI.BackgroundColor = 'Black'
+        $Host.UI.RawUI.ForegroundColor = 'White'
+        $Host.UI.RawUI.WindowTitle = "RAMCleaner v$Version"
+        Add-Type -TypeDefinition $sourceFont -ErrorAction Stop
+        [ConsoleFontManager]::SetBalancedFont()
+        [ConsoleFontManager]::DisableQuickEdit()
+        Clear-Host
+    } catch {}
     Write-Host ""
     Write-Host "  ██████╗   █████╗  ███╗   ███╗     ██████╗ ██╗     ███████╗  █████╗  ███╗   ██╗ ███████╗ ██████╗ " -ForegroundColor Cyan
     Write-Host "  ██╔══██╗ ██╔══██╗ ████╗ ████║    ██╔════╝ ██║     ██╔════╝ ██╔══██╗ ████╗  ██║ ██╔════╝ ██╔══██╗" -ForegroundColor Cyan
@@ -100,381 +299,71 @@ if (-not $Silent) {
     Write-Host "  ██║  ██║ ██║  ██║ ██║ ╚═╝ ██║    ╚██████╗ ███████╗███████╗ ██║  ██║ ██║ ╚████║ ███████╗ ██║  ██║" -ForegroundColor Cyan
     Write-Host "  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═╝     ╚═╝     ╚═════╝ ╚══════╝╚══════╝ ╚═╝  ╚═╝ ╚═╝  ╚═══╝ ╚══════╝ ╚═╝  ╚═╝" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "         S İ S T E M   P E R F O R M A N S   O P T İ M İ Z A S Y O N U" -ForegroundColor Yellow
-    Write-Host "                                   v1.5.1" -ForegroundColor DarkGray
+    Write-Host "         B E L L E K   B A K I M I" -ForegroundColor Yellow
+    Write-Host "                                   v1.6.0" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  [i] Barış Berke Çetin 2026  |  github.com/brsbrkctn" -ForegroundColor DarkGray
     Write-Host "  ─────────────────────────────────────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
     Write-Host ""
 }
 
-# ============================================================
-# BÖLÜM 3: Otomatik Güncelleme Kontrolü (In-Place Auto-Update)
-# ============================================================
-function Invoke-RAMCleanerAutoUpdate {
-    param(
-        [string]$CurrentVersion = "1.5.1",
-        [string]$ScriptDir = $PSScriptRoot
-    )
-
-    try {
-        if (-not $Silent) {
-            Write-Host "  [*] Sürüm Denetimi  : " -NoNewline -ForegroundColor White
-            Write-Host "Kontrol ediliyor..." -NoNewline -ForegroundColor DarkGray
-        }
-
-        if (-not $ScriptDir) {
-            $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-        }
-        if (-not $ScriptDir) {
-            $ScriptDir = (Get-Location).Path
-        }
-
-        # TLS 1.2 protokolü zorunlu (GitHub API için)
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls11 -bor [System.Net.SecurityProtocolType]::Tls
-
-        $apiUrl = "https://api.github.com/repos/brsbrkctn/RAMCleaner/releases/latest"
-        $req = [System.Net.HttpWebRequest]::Create($apiUrl)
-        $req.UserAgent = "RAMCleaner-AutoUpdate"
-        $req.Timeout = 2000
-        $req.ReadWriteTimeout = 2000
-
-        $resp = $req.GetResponse()
-        $stream = $resp.GetResponseStream()
-        $reader = New-Object System.IO.StreamReader($stream)
-        $json = $reader.ReadToEnd()
-        $reader.Close()
-        $resp.Close()
-
-        $release = $json | ConvertFrom-Json
-        $remoteTag = $release.tag_name
-        $remoteVerStr = $remoteTag -replace '^[vV]', ''
-        $localVerStr = $CurrentVersion -replace '^[vV]', ''
-
-        $remoteVer = [System.Version]$remoteVerStr
-        $localVer = [System.Version]$localVerStr
-
-        if ($remoteVer -gt $localVer) {
-            Write-Host "`r  [*] Sürüm Denetimi  : " -NoNewline -ForegroundColor Cyan
-            Write-Host "Yeni sürüm bulundu ($remoteTag)!          " -ForegroundColor Yellow
-            Write-Host "  [i] Güncelleme indiriliyor, lütfen bekleyin..." -ForegroundColor Gray
-
-            $zipAsset = $release.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
-            $tempZip = Join-Path $env:TEMP "RAMCleaner_Update_$remoteTag.zip"
-
-            $wc = New-Object System.Net.WebClient
-            $wc.Headers.Add("User-Agent", "RAMCleaner-AutoUpdate")
-
-            $updatedSuccessfully = $false
-            if ($zipAsset) {
-                $wc.DownloadFile($zipAsset.browser_download_url, $tempZip)
-                if (Test-Path $tempZip) {
-                    Expand-Archive -Path $tempZip -DestinationPath $ScriptDir -Force
-                    Remove-Item $tempZip -Force -ErrorAction SilentlyContinue
-                    $updatedSuccessfully = $true
-                }
-            }
-
-            if (-not $updatedSuccessfully) {
-                # Fallback: Doğrudan güncel ClearMemory.ps1 dosyasını çek
-                $rawUrl = "https://raw.githubusercontent.com/brsbrkctn/RAMCleaner/main/ClearMemory.ps1"
-                $targetFile = Join-Path $ScriptDir "ClearMemory.ps1"
-                $wc.DownloadFile($rawUrl, $targetFile)
-                $updatedSuccessfully = $true
-            }
-
-            Write-Host "  [OK] RAMCleaner başarıyla $remoteTag sürümüne güncellendi!" -ForegroundColor Green
-            Write-Host ""
-            Start-Sleep -Milliseconds 800
-
-            # Güncel sürümle yeniden başlat ve sonsuz döngüyü önle
-            $newPs1 = Join-Path $ScriptDir "ClearMemory.ps1"
-            if (Test-Path $newPs1) {
-                & $newPs1 -SkipUpdate
-                exit
-            }
-        } else {
-            if (-not $Silent) {
-                Write-Host "`r  [OK] Sürüm Denetimi : " -NoNewline -ForegroundColor Green
-                Write-Host "v$CurrentVersion (En güncel sürüm)       " -ForegroundColor DarkGray
-                Write-Host ""
-            }
-        }
-    } catch {
-        if (-not $Silent) {
-            Write-Host "`r  [i] Sürüm Denetimi  : " -NoNewline -ForegroundColor DarkGray
-            Write-Host "Çevrimdışı mod (v$CurrentVersion)        " -ForegroundColor DarkGray
-            Write-Host ""
-        }
-    }
-}
-
-if (-not $Silent -and -not $SkipUpdate) {
-    Invoke-RAMCleanerAutoUpdate -CurrentVersion "1.5.1" -ScriptDir $PSScriptRoot
-}
-
-# ============================================================
-# BÖLÜM 4: Win32 Memory Cleaner API (Orijinal Güçlü NT Çekirdek Motoru)
-# ============================================================
-$sourceCleaner = @"
-using System;
-using System.Runtime.InteropServices;
-
-public class MemoryCleaner {
-    [DllImport("ntdll.dll")]
-    public static extern uint NtSetSystemInformation(int SystemInformationClass, ref int SystemInformation, int SystemInformationLength);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
-
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out long lpLuid);
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
-    public struct TOKEN_PRIVILEGES {
-        public int PrivilegeCount;
-        public long Luid;
-        public int Attributes;
-    }
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    public static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
-
-    public static bool EnablePrivilege(string privilege) {
-        IntPtr token;
-        if (OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, 0x0020, out token)) {
-            TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
-            tp.PrivilegeCount = 1;
-            tp.Attributes = 2;
-            LookupPrivilegeValue(null, privilege, out tp.Luid);
-            AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
-            return true;
-        }
-        return false;
-    }
-
-    public static uint ClearAll() {
-        EnablePrivilege("SeProfileSingleProcessPrivilege");
-        EnablePrivilege("SeIncreaseQuotaPrivilege");
-        
-        uint result = 0;
-        int command = 2;
-        result |= NtSetSystemInformation(80, ref command, 4);
-
-        command = 3;
-        result |= NtSetSystemInformation(80, ref command, 4);
-
-        command = 4;
-        result |= NtSetSystemInformation(80, ref command, 4);
-
-        return result;
-    }
-}
-"@
-
-try {
-    Add-Type -TypeDefinition $sourceCleaner -ErrorAction Stop
-} catch {}
-
-# ============================================================
-# BÖLÜM 5: RAM Bilgisi & Görsel Formatlama
-# ============================================================
-function Get-RAMInfo {
-    try {
-        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-        $totalMB = [Math]::Round($os.TotalVisibleMemorySize / 1024)
-        $freeMB = [Math]::Round($os.FreePhysicalMemory / 1024)
-        $usedMB = $totalMB - $freeMB
-        $percent = [Math]::Round(($usedMB / $totalMB) * 100)
-        $totalGB = [Math]::Round($totalMB / 1024, 1)
-        $usedGB = [Math]::Round($usedMB / 1024, 1)
-        $freeGB = [Math]::Round($freeMB / 1024, 1)
-        return @{ 
-            TotalMB = $totalMB; UsedMB = $usedMB; FreeMB = $freeMB; Percent = $percent
-            TotalGB = $totalGB; UsedGB = $usedGB; FreeGB = $freeGB
-        }
-    } catch {
-        return $null
-    }
-}
-
-function Format-RAMBar {
-    param([int]$Percent, [int]$Length = 20)
-    $filledCount = [Math]::Round(($Percent / 100) * $Length)
-    if ($filledCount -gt $Length) { $filledCount = $Length }
-    if ($filledCount -lt 0) { $filledCount = 0 }
-    $emptyCount = $Length - $filledCount
-    $bar = ("#" * $filledCount) + ("-" * $emptyCount)
-    $pctStr = "$Percent%".PadLeft(4)
-    return "[$bar] $pctStr"
-}
-
+if (-not $Silent -and -not $SkipUpdate) { Invoke-UpdateNotice }
 $ramBefore = Get-RAMInfo
-
-if (-not $Silent -and $ramBefore) {
-    $barBefore = Format-RAMBar -Percent $ramBefore.Percent
-    Write-Host "  [*] RAM Durumu:" -ForegroundColor White
-    Write-Host "  Önce  : " -NoNewline -ForegroundColor Gray
-    Write-Host $barBefore -NoNewline -ForegroundColor Yellow
-    Write-Host "  ($($ramBefore.UsedGB) GB / $($ramBefore.TotalGB) GB)" -ForegroundColor Gray
-    Write-Host ""
-    Write-Host "  [*] Optimizasyon İşlemleri:" -ForegroundColor White
-}
-
-# ============================================================
-# BÖLÜM 6: Temizlik Adımları
-# ============================================================
-function Execute-Step {
-    param(
-        [string]$Title,
-        [scriptblock]$Action
-    )
-
-    if ($Silent) {
-        try { & $Action } catch {}
-        return
+if (-not $Silent) { Write-RAMInfo 'Önce' $ramBefore }
+$success = $true
+foreach ($operation in $plan) {
+    $step = switch ($operation) {
+        'WorkingSets' { Invoke-Step 'Çalışma kümeleri' { Invoke-NativeMemory 2 } }
+        'Modified'    { Invoke-Step 'Modified list' { Invoke-NativeMemory 3 } }
+        'Standby'     { Invoke-Step 'Standby list' { Invoke-NativeMemory 4 } }
+        'TempPreview' { Invoke-Step 'Geçici dosya önizleme' {
+            $r = Invoke-TempMaintenance -Root (Get-UserTempRoot) -Cutoff ([datetime]::UtcNow.AddDays(-$TempAgeDays))
+            "$($r.Candidates) dosya, $($r.CandidateBytes) bayt; silinmedi."
+        } }
+        'TempClean' { Invoke-Step 'Geçici dosyalar' {
+            $r = Invoke-TempMaintenance -Root (Get-UserTempRoot) -Cutoff ([datetime]::UtcNow.AddDays(-$TempAgeDays)) -Delete
+            $detail = "$($r.Deleted) dosya silindi ($($r.DeletedBytes) mantıksal bayt); $($r.Failed) başarısız."
+            if ($r.Failed -gt 0) { throw $detail }
+            $detail
+        } }
+        'DNS' { Invoke-Step 'DNS' {
+            & "$env:SystemRoot\System32\ipconfig.exe" /flushdns | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "ipconfig exit code $LASTEXITCODE" }
+            'DNS çözümleyici önbelleği sıfırlandı.'
+        } }
+        'Clipboard' { Invoke-Step 'Pano' {
+            Set-Clipboard -Value '' -ErrorAction Stop
+            'Pano boşaltıldı.'
+        } }
     }
-
-    $spinner = @('-', '\', '|', '/')
-    for ($i = 0; $i -lt 8; $i++) {
-        $char = $spinner[$i % $spinner.Length]
-        Write-Host -NoNewline "`r  [$char] $Title..." -ForegroundColor Cyan
-        Start-Sleep -Milliseconds 30
-    }
-
-    $extraInfo = ""
-    try {
-        $res = & $Action
-        if ($res -and $res.Detail) {
-            $extraInfo = "  " + $res.Detail
-        }
-    } catch {
-        $extraInfo = " (Hata)"
-    }
-
-    Write-Host "`r  [OK] " -NoNewline -ForegroundColor Green
-    Write-Host "$Title" -NoNewline -ForegroundColor White
-    if ($extraInfo) {
-        Write-Host $extraInfo -ForegroundColor DarkGray
-    } else {
-        Write-Host ""
-    }
-    Start-Sleep -Milliseconds 40
+    if (-not $step) { $success = $false }
 }
-
-# 1. DNS Flush
-Execute-Step -Title "DNS Ağ Önbelleği Temizliği         " -Action {
-    ipconfig /flushdns *>$null
-    return @{ Detail = "(Sıfırlandı)" }
-}
-
-# 2. Temp Dosyaları Temizliği
-Execute-Step -Title "Geçici Dosyalar Temizliği           " -Action {
-    [double]$tempBytes = 0
-
-    try {
-        $userTemp = [System.IO.Path]::GetTempPath()
-        if (Test-Path $userTemp) {
-            $files = Get-ChildItem -Path $userTemp -Recurse -Force -ErrorAction SilentlyContinue
-            if ($files) {
-                $measure = $files | Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue
-                if ($measure -and $measure.Sum) {
-                    $tempBytes += [double]$measure.Sum
-                }
-                $files | Remove-Item -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue *>$null
-            }
-        }
-    } catch {}
-
-    try {
-        $winTemp = "$env:SystemRoot\Temp"
-        if (Test-Path $winTemp) {
-            $winFiles = Get-ChildItem -Path $winTemp -Recurse -Force -ErrorAction SilentlyContinue
-            if ($winFiles) {
-                $winMeasure = $winFiles | Measure-Object -Property Length -Sum -ErrorAction SilentlyContinue
-                if ($winMeasure -and $winMeasure.Sum) {
-                    $tempBytes += [double]$winMeasure.Sum
-                }
-                $winFiles | Remove-Item -Recurse -Force -Confirm:$false -ErrorAction SilentlyContinue *>$null
-            }
-        }
-    } catch {}
-
-    if ($tempBytes -gt 0) {
-        $freedDiskMB = [Math]::Round($tempBytes / 1MB, 1)
-        return @{ Detail = "(+$freedDiskMB MB Disk Alanı)" }
-    } else {
-        return @{ Detail = "(Temiz)" }
-    }
-}
-
-# 3. Clipboard Flush
-Execute-Step -Title "Pano (Clipboard) Hafızası           " -Action {
-    try {
-        cmd /c "echo off | clip" *>$null
-    } catch {}
-    return @{ Detail = "(Boşaltıldı)" }
-}
-
-# 4. RAM Standby List Purge (Orijinal v1.1.0 Motoru)
-Execute-Step -Title "RAM Standby List & Önbellek Purge   " -Action {
-    [MemoryCleaner]::ClearAll() | Out-Null
-    return @{ Detail = "(Tamamlandı)" }
-}
-
-# ============================================================
-# BÖLÜM 7: Sonuç Raporu & Kapanış
-# ============================================================
 $ramAfter = Get-RAMInfo
-$freedMB = 0
-$freedGB = 0
-if ($ramBefore -and $ramAfter) {
-    $freedMB = $ramAfter.FreeMB - $ramBefore.FreeMB
-    $freedGB = [Math]::Round($freedMB / 1024, 1)
-}
-
 if (-not $Silent) {
-    Write-Host ""
-    Write-Host "  [*] Sonuç:" -ForegroundColor White
-    if ($ramAfter) {
-        $barAfter = Format-RAMBar -Percent $ramAfter.Percent
-        Write-Host "  Sonra : " -NoNewline -ForegroundColor Gray
-        Write-Host $barAfter -NoNewline -ForegroundColor Green
-        Write-Host "  ($($ramAfter.UsedGB) GB / $($ramAfter.TotalGB) GB)" -ForegroundColor Gray
+    Write-RAMInfo 'Sonra' $ramAfter
+    if ($ramBefore -and $ramAfter) {
+        Write-Host "  [i] Kullanılabilir bellek farkı: $($ramAfter.FreeMB - $ramBefore.FreeMB) MB."
+        Write-Host '      Anlık sistem ölçümüdür; hız veya FPS kazancını göstermez.' -ForegroundColor DarkGray
     }
-    Write-Host ""
-    Write-Host "  ═════════════════════════════════════════════════════════════════════════════════════════════" -ForegroundColor DarkGray
-    if ($freedGB -gt 0) {
-        Write-Host "  [+] +$freedGB GB RAM Serbest Bırakıldı  |  Sistem Yüksek Performansa Hazır" -ForegroundColor Green
-    } elseif ($freedMB -gt 0) {
-        Write-Host "  [+] +$freedMB MB RAM Serbest Bırakıldı  |  Sistem Yüksek Performansa Hazır" -ForegroundColor Green
-    } else {
-        Write-Host "  [+] Tüm Önbellek Boşaltıldı  |  Sistem Optimum Seviyede" -ForegroundColor Green
-    }
-    Write-Host "  ═════════════════════════════════════════════════════════════════════════════════════════════" -ForegroundColor DarkGray
-    Write-Host ""
+    if ($success) { Write-Host '  [OK] Seçilen işlemler tamamlandı.' -ForegroundColor Green }
+    else { Write-Host '  [!] Bir veya daha fazla işlem başarısız.' -ForegroundColor Yellow }
 }
-
-# Windows Masaüstü Bildirimi (Toast/Balloon)
-try {
-    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
-    $notify = New-Object System.Windows.Forms.NotifyIcon
-    $notify.Icon = [System.Drawing.SystemIcons]::Information
-    $notify.BalloonTipTitle = "RAMCleaner"
-    if ($freedGB -gt 0) {
-        $notify.BalloonTipText = "Sistem optimize edildi! +$freedGB GB RAM serbest bırakıldı."
-    } elseif ($freedMB -gt 0) {
-        $notify.BalloonTipText = "Sistem optimize edildi! +$freedMB MB RAM serbest bırakıldı."
-    } else {
-        $notify.BalloonTipText = "Tüm işlemler tamamlandı. Sistem optimum performansta!"
-    }
-    $notify.Visible = $true
-    $notify.ShowBalloonTip(3000)
-    Start-Sleep -Milliseconds 400
-    $notify.Dispose()
-} catch {}
-
+# Preserve a brief result window for double-click users; never claim a speed gain.
 if (-not $Silent) {
-    Write-Host "  Pencere 3 saniye sonra otomatik kapanacak..." -ForegroundColor DarkGray
     Start-Sleep -Seconds 3
+} else {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $notify = New-Object System.Windows.Forms.NotifyIcon
+        try {
+            $notify.Icon = [System.Drawing.SystemIcons]::Information
+            $notify.BalloonTipTitle = 'RAMCleaner'
+            if ($success) { $notify.BalloonTipText = 'Standby işlemi tamamlandı.' }
+            else { $notify.BalloonTipText = 'Standby işlemi başarısız. Görev sonucunu kontrol edin.' }
+            $notify.Visible = $true
+            $notify.ShowBalloonTip(3000)
+            Start-Sleep -Milliseconds 400
+        } finally { $notify.Dispose() }
+    } catch {}
 }
+if ($success) { exit 0 } else { exit 1 }
