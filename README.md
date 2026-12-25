@@ -4,9 +4,9 @@ Windows 10 ve 11 için sıfır bağımlılıkla çalışan açık kaynaklı bell
 
 ## Kullanım
 
-**v1.6.0 kaynak kodu**: Varsayılan işlem yalnızca Standby List temizliğidir. DNS, pano, geçici dosyalar, çalışma kümeleri ve Modified List kendiliğinden değiştirilmez. Başarı, Windows'un işlemi kabul ettiğini ifade eder; daha yüksek FPS veya sistem hızını garanti etmez. Windows normalde bekleme belleğini gerektiğinde yeniden kullanır; temizlemek önbellek isabetlerini azaltabilir. Sorununuz yoksa düzenli bellek temizliği gerekli değildir.
+**v1.6.0**: Varsayılan işlem yalnızca Standby List temizliğidir. DNS, pano, geçici dosyalar, çalışma kümeleri ve Modified List kendiliğinden değiştirilmez. Başarı, Windows'un işlemi kabul ettiğini ifade eder; daha yüksek FPS veya sistem hızını garanti etmez. Windows normalde bekleme belleğini gerektiğinde yeniden kullanır; temizlemek önbellek isabetlerini azaltabilir. Sorununuz yoksa düzenli bellek temizliği gerekli değildir.
 
-- Kararlı paketleri [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin ve ZIP dosyasını çıkarın. v1.6.0 bu kaynak değişiklikleri yayınlandığında paketlenecektir; repodaki eski ZIP ve mevcut release kendiliğinden güncellenmez.
+- Kararlı paketleri [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin ve ZIP dosyasını çıkarın. v1.6.0 paketi GitHub Releases üzerinden sunulur. Eski sürümden geçerken yeni ZIP dosyasını ayrı bir klasöre çıkarın.
 - `RAM_Temizle.bat`: yönetici izni isteyerek standart görünümü açar.
 - `CreateDesktopShortcut.bat`: yönetici yetkili masaüstü kısayolu oluşturur.
 - `RAM_Temizle.bat --silent`: Standby List işlemi ve kısa masaüstü bildirimi.
