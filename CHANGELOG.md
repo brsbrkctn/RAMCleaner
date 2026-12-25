@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - planned 1.7.0
+
+- Added a read-only memory analysis screen with available physical RAM, commit usage/limit, conservative snapshot pressure indicators and explicit advice. Missing telemetry is reported without claiming a healthy state.
+- Double-click defaults to analysis without elevation; exit is the first option and standby maintenance is opt-in. Silent scheduling remains unchanged. Desktop shortcut no longer forces elevation.
+- Added boundary, missing-data, invalid-mode and read-only launcher regression tests.
+
 ## [1.6.0] - 2026-12-25
 
 - Default and scheduled maintenance now attempt only standby-list cleaning. Working-set trimming, modified-list flushing, DNS and clipboard require explicit opt-in; silent mode does not permit those options.

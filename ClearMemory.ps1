@@ -1,11 +1,11 @@
 ﻿param(
-    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun,
+    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze,
     [switch]$NoMemory, [switch]$EmptyWorkingSets, [switch]$FlushModified,
     [switch]$PreviewTemp, [switch]$CleanTemp,
     [ValidateRange(7,3650)][int]$TempAgeDays = 7,
     [switch]$FlushDns, [switch]$ClearClipboard, [switch]$FunctionsOnly
 )
-$Version = '1.6.0'
+$Version = '1.7.0'
 
 $sourceFont = @"
 using System;
@@ -145,15 +145,78 @@ function Get-CleaningPlan {
     if ($ClearClipboard) { 'Clipboard' }
 }
 
+
+function Get-MemoryAssessment {
+    param([double]$TotalBytes, [double]$AvailableBytes, [double]$CommittedBytes = -1, [double]$CommitLimit = -1)
+    if ($TotalBytes -le 0 -or $AvailableBytes -lt 0 -or $AvailableBytes -gt $TotalBytes) { return $null }
+    $commitKnown = $CommittedBytes -ge 0 -and $CommitLimit -gt 0
+    $availableRatio = $AvailableBytes / $TotalBytes
+    $commitRatio = if ($commitKnown) { $CommittedBytes / $CommitLimit } else { $null }
+    $physicalHigh = $AvailableBytes -lt [Math]::Max(512MB, $TotalBytes * 0.05)
+    $physicalWatch = $AvailableBytes -lt [Math]::Max(1GB, $TotalBytes * 0.10)
+    $state = 'Normal'
+    if ($physicalHigh -or ($commitKnown -and $commitRatio -ge 0.90)) { $state = 'High' }
+    elseif ($physicalWatch -or ($commitKnown -and $commitRatio -ge 0.80)) { $state = 'Watch' }
+    elseif (-not $commitKnown) { $state = 'Unknown' }
+    return @{
+        TotalMB = [Math]::Round($TotalBytes / 1MB)
+        FreeMB = [Math]::Round($AvailableBytes / 1MB)
+        Percent = [Math]::Round((1 - $availableRatio) * 100)
+        CommitMB = if ($commitKnown) { [Math]::Round($CommittedBytes / 1MB) } else { $null }
+        CommitLimitMB = if ($commitKnown) { [Math]::Round($CommitLimit / 1MB) } else { $null }
+        CommitPercent = if ($commitKnown) { [Math]::Round($commitRatio * 100) } else { $null }
+        State = $state
+        PhysicalHigh = $physicalHigh
+        CommitKnown = $commitKnown
+    }
+}
+
 function Get-RAMInfo {
     try {
-        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-        if ($os.TotalVisibleMemorySize -le 0 -or $os.FreePhysicalMemory -lt 0 -or
-            $os.FreePhysicalMemory -gt $os.TotalVisibleMemorySize) { return $null }
-        $totalMB = [Math]::Round($os.TotalVisibleMemorySize / 1024)
-        $freeMB = [Math]::Round($os.FreePhysicalMemory / 1024)
-        return @{ TotalMB = $totalMB; FreeMB = $freeMB; Percent = [Math]::Round((1 - $freeMB / $totalMB) * 100) }
+        $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5 -ErrorAction Stop
+        $memory = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -OperationTimeoutSec 5 -ErrorAction Stop
+        if ($null -eq $os.TotalVisibleMemorySize -or $null -eq $memory.AvailableBytes) { return $null }
+        $committed = if ($null -ne $memory.CommittedBytes) { [double]$memory.CommittedBytes } else { -1 }
+        $limit = if ($null -ne $memory.CommitLimit) { [double]$memory.CommitLimit } else { -1 }
+        return Get-MemoryAssessment -TotalBytes ([double]$os.TotalVisibleMemorySize * 1024) -AvailableBytes ([double]$memory.AvailableBytes) -CommittedBytes $committed -CommitLimit $limit
     } catch { return $null }
+}
+
+function Write-MemoryAnalysis {
+    param($Info)
+    Write-Host ''
+    Write-Host "  RAMCleaner v$Version | BELLEK ANALİZİ" -ForegroundColor Cyan
+    Write-Host '  Salt okunur ölçüm - hiçbir temizleme yapılmadı.' -ForegroundColor DarkGray
+    Write-Host '  --------------------------------------------------' -ForegroundColor DarkGray
+    if ($null -eq $Info) {
+        Write-Host '  [!] Bellek ölçümü alınamadı. Temizlik önerilmiyor.' -ForegroundColor Yellow
+        return
+    }
+    Write-RAMInfo 'Fiziksel RAM' $Info
+    if ($Info.CommitKnown) {
+        Write-Host "  Ayrılan bellek (commit): $($Info.CommitMB) / $($Info.CommitLimitMB) MB (%$($Info.CommitPercent))" -ForegroundColor Cyan
+    } else { Write-Host '  Ayrılan bellek (commit): ölçüm alınamadı.' -ForegroundColor Yellow }
+    Write-Host '  Kullanılabilir RAM, geri kazanılabilir önbelleği de içerir.'
+    Write-Host '  Commit, RAM + disk destekli bellek taahhüdüdür; RAM kullanımı değildir.'
+    switch ($Info.State) {
+        'Normal' {
+            Write-Host '  [OK] Anlık baskı belirtisi düşük. Temizlik gerekli görünmüyor.' -ForegroundColor Green
+        }
+        'Watch' {
+            Write-Host '  [!] Bellek baskısı ihtimali artıyor. Kullanımı takip edin.' -ForegroundColor Yellow
+        }
+        'High' {
+            Write-Host '  [!] Kullanılabilir RAM az veya commit sınırına yaklaşıldı.' -ForegroundColor Yellow
+            Write-Host '      Kullanmadığınız uygulamaları kapatın; gerekirse yeniden ölçün.'
+        }
+        default {
+            Write-Host '  [!] Ölçüm eksik. Baskı hakkında güvenilir karar verilemiyor.' -ForegroundColor Yellow
+        }
+    }
+    Write-Host '  Tek örnek kesin tanı değildir; takılma ve sürekli baskı ayrıca incelenmelidir.' -ForegroundColor DarkGray
+    Write-Host '  Önbelleği boşaltmak performansı düşürebilir; commit sorununu çözmez.' -ForegroundColor DarkGray
+    Write-Host '  İsteğe bağlı bakım: RAM_Temizle.bat --clean'
+    Write-Host ''
 }
 
 function Write-RAMInfo {
@@ -266,6 +329,16 @@ function Test-Admin {
 }
 
 if ($FunctionsOnly) { return }
+if ($Analyze) {
+    if ($Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) {
+        Write-Error 'Analyze cannot be combined with maintenance options.'
+        exit 2
+    }
+    if ($DryRun) { Write-Output 'DRY RUN: Analysis (read-only)'; exit 0 }
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    Write-MemoryAnalysis (Get-RAMInfo)
+    exit 0
+}
 try {
     $plan = @(Get-CleaningPlan -NoMemory:$NoMemory -EmptyWorkingSets:$EmptyWorkingSets -FlushModified:$FlushModified -PreviewTemp:$PreviewTemp -CleanTemp:$CleanTemp -FlushDns:$FlushDns -ClearClipboard:$ClearClipboard -Silent:$Silent)
 } catch { Write-Error $_; exit 2 }
@@ -301,7 +374,7 @@ if (-not $Silent) {
     Write-Host "  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═╝     ╚═╝     ╚═════╝ ╚══════╝╚══════╝ ╚═╝  ╚═╝ ╚═╝  ╚═══╝ ╚══════╝ ╚═╝  ╚═╝" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "         B E L L E K   B A K I M I" -ForegroundColor Yellow
-    Write-Host "                                   v1.6.0" -ForegroundColor DarkGray
+    Write-Host "                                   v$Version" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  [i] Barış Berke Çetin 2026  |  github.com/brsbrkctn" -ForegroundColor DarkGray
     Write-Host "  ─────────────────────────────────────────────────────────────────────────────────────────────" -ForegroundColor DarkGray

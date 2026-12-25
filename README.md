@@ -4,20 +4,29 @@ Windows 10 ve 11 için sıfır bağımlılıkla çalışan açık kaynaklı bell
 
 ## Kullanım
 
-**v1.6.0**: Varsayılan işlem yalnızca Standby List temizliğidir. DNS, pano, geçici dosyalar, çalışma kümeleri ve Modified List kendiliğinden değiştirilmez. Başarı, Windows'un işlemi kabul ettiğini ifade eder; daha yüksek FPS veya sistem hızını garanti etmez. Windows normalde bekleme belleğini gerektiğinde yeniden kullanır; temizlemek önbellek isabetlerini azaltabilir. Sorununuz yoksa düzenli bellek temizliği gerekli değildir.
+**v1.7.0 kaynak kodu (yayınlanmadı)**: Çift tıklama varsayılan olarak salt okunur bellek analizini açar. Standby List temizliği ayrı bir seçimdir. DNS, pano, geçici dosyalar, çalışma kümeleri ve Modified List kendiliğinden değiştirilmez. Başarı, Windows'un işlemi kabul ettiğini ifade eder; daha yüksek FPS veya sistem hızını garanti etmez. Windows normalde bekleme belleğini gerektiğinde yeniden kullanır; temizlemek önbellek isabetlerini azaltabilir. Sorununuz yoksa düzenli bellek temizliği gerekli değildir.
 
-- Kararlı paketleri [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin ve ZIP dosyasını çıkarın. v1.6.0 paketi GitHub Releases üzerinden sunulur. Eski sürümden geçerken yeni ZIP dosyasını ayrı bir klasöre çıkarın.
-- `RAM_Temizle.bat`: yönetici izni isteyerek standart görünümü açar.
-- `CreateDesktopShortcut.bat`: yönetici yetkili masaüstü kısayolu oluşturur.
+- Kararlı paketleri [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin ve ZIP dosyasını çıkarın. Yayımlanan son kararlı paket v1.6.0; v1.7.0 kaynak kodu henüz paketlenmedi. Eski sürümden geçerken yeni ZIP dosyasını ayrı bir klasöre çıkarın.
+- `RAM_Temizle.bat`: yönetici izni olmadan analiz açar. 1 ile çıkış, 2 ile isteğe bağlı Standby bakımı.
+- `CreateDesktopShortcut.bat`: yönetici izni zorunlu olmayan masaüstü kısayolu oluşturur; önceki kısayolları yenilemek için tekrar çalıştırın.
+- `RAM_Temizle.bat --analyze`: yalnızca analiz; çıkış seçimi beklemez.
+- `RAM_Temizle.bat --clean`: açıkça Standby bakımını seçer; yönetici izni isteyebilir.
 - `RAM_Temizle.bat --silent`: Standby List işlemi ve kısa masaüstü bildirimi.
-- `RAM_Temizle.bat --dry-run`: UAC, ağ isteği ya da temizlik olmadan yalnızca işlem planını gösterir.
+- `RAM_Temizle.bat --dry-run`: analiz planı; `--clean --dry-run` veya `--silent --dry-run` bakım planını UAC, ağ isteği ya da temizlik olmadan gösterir.
 - `OtoTemizle_Kur.bat`: mevcut görev varsa yeniler, yalnızca görevi oluşturan yönetici kullanıcının oturumu açıldığında Standby işlemi yapar. Kaldırmak için `OtoTemizle_Kaldir.bat`. Eski kurulumları güncel dosyalarla yeniden kurun. Görevin Son Çalıştırma Sonucu alanı 0 (başarı), 1 (işlem hatası), 2 (geçersiz seçenek) kodlarını gösterir. Görev oluşturma gerçek bellek temizliğinin başarılı olduğunu garanti etmez; dosyalar taşınırsa görevi yeniden kurun. Güvendiğiniz ayrı bir klasörden çalıştırın; yönetici yetkili görev o klasördeki betiği çalıştırır.
+
+### Bellek analizi
+
+Analiz, Windows'un kullanılabilir fiziksel belleğini (geri kazanılabilir önbellek dahil) ve ayrılan bellek (commit) kullanımını/sınırını ayrı gösterir. Commit RAM kullanımı değildir. Düşük kullanılabilir bellek ve yüksek commit için ihtiyatlı anlık uyarı eşikleri kullanılır: kullanılabilir RAM 512 MB veya toplamın %5'inden büyük olan eşikten düşükse ya da commit %90'a ulaşırsa yüksek; 1 GB veya %10 eşiğinden düşükse ya da commit %80'e ulaşırsa takip önerilir. Eksik ölçümde kesin sonuç verilmez. Tek ölçüm, sürekli sayfalama veya performans kaybı teşhisi değildir. Önbelleği boşaltmak performansı düşürebilir; commit sorununu çözmez.
 
 ### Gelişmiş seçenekler
 
-Komutları betiğin klasöründeki Windows PowerShell 5.1 üzerinden çalıştırın. Bellek işlemleri yönetici izni gerektirir. `-SkipUpdate` çevrimiçi sürüm bildirimini kapatır. Güncelleme denetimi yalnızca yeni sürümü bildirir; hiçbir dosya indirmez, değiştirmez veya çalıştırmaz.
+Komutları betiğin klasöründeki Windows PowerShell 5.1 üzerinden çalıştırın. PowerShell betiğinin doğrudan, parametresiz çalıştırılması önceki Standby bakım davranışını korur; analiz için -Analyze seçin. Bellek işlemleri yönetici izni gerektirir. `-SkipUpdate` çevrimiçi sürüm bildirimini kapatır. Güncelleme denetimi yalnızca yeni sürümü bildirir; hiçbir dosya indirmez, değiştirmez veya çalıştırmaz.
 
 ```powershell
+# Önerili, salt okunur analiz; yönetici gerekmez
+.\ClearMemory.ps1 -Analyze
+
 # Sadece bellek durumunu oku; yönetici gerekmez
 .\ClearMemory.ps1 -NoMemory -SkipUpdate
 

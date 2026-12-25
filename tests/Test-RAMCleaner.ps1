@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 $script=Join-Path $repo 'ClearMemory.ps1'
 function Assert($Condition, [string]$Message) {
@@ -14,6 +14,23 @@ $parseErrors=$null
 [Management.Automation.Language.Parser]::ParseFile($script,[ref]$tokens,[ref]$parseErrors) | Out-Null
 Assert ($parseErrors.Count -eq 0) "PowerShell parser: $parseErrors"
 . $script -FunctionsOnly
+
+# Physical available includes reclaimable cache; use commit separately.
+Assert ((Get-MemoryAssessment 16GB 8GB 10GB 32GB).State -eq 'Normal') 'healthy snapshot'
+Assert ((Get-MemoryAssessment 16GB 2GB 27GB 32GB).State -eq 'Watch') 'commit warning'
+Assert ((Get-MemoryAssessment 16GB 8GB 30GB 32GB).State -eq 'High') 'high commit independent of RAM'
+Assert ((Get-MemoryAssessment 16GB 400MB 1GB 32GB).State -eq 'High') 'very low physical available'
+Assert ((Get-MemoryAssessment 16GB 1200MB 1GB 32GB).State -eq 'Watch') 'low physical available'
+Assert ((Get-MemoryAssessment 16GB 8GB).State -eq 'Unknown') 'missing commit is not healthy'
+Assert ((Get-MemoryAssessment 16GB 800MB).State -eq 'High') 'low available with missing commit'
+Assert ($null -eq (Get-MemoryAssessment 0 0)) 'invalid total rejected'
+Assert ($null -eq (Get-MemoryAssessment 16GB 17GB)) 'invalid available rejected'
+Assert ((Get-MemoryAssessment 16GB 8GB 80 100).State -eq 'Watch') '80 percent commit boundary'
+Assert ((Get-MemoryAssessment 16GB 8GB 90 100).State -eq 'High') '90 percent commit boundary'
+Assert ((Get-MemoryAssessment 16GB 8GB 110 100).CommitPercent -eq 110) 'commit beyond limit not clamped'
+Assert ((Get-MemoryAssessment 16GB 8GB 0 100).CommitKnown) 'zero commit is valid'
+Assert (-not (Get-MemoryAssessment 16GB 8GB 10 0).CommitKnown) 'invalid commit limit'
+
 Assert ((@(Get-CleaningPlan) -join ',') -eq 'Standby') 'default standby only'
 Assert ((@(Get-CleaningPlan -Silent) -join ',') -eq 'Standby') 'silent standby only'
 Assert ((@(Get-CleaningPlan -EmptyWorkingSets -FlushModified) -join ',') -eq 'WorkingSets,Modified,Standby') 'advanced memory opt-in'
@@ -66,7 +83,17 @@ try {
     foreach ($name in @('ClearMemory.ps1','RAM_Temizle.bat','OtoTemizle_Kur.bat')) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $copy }
     $launcher=Join-Path $copy 'RAM_Temizle.bat'
     $output=& $launcher --dry-run
-    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Standby') 'BAT dry-run entry point'
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Analysis') 'default BAT dry-run entry point'
+    $output=& $launcher --clean --dry-run
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Standby') 'explicit clean BAT dry-run'
+    $output=& $launcher --analyze --dry-run
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Analysis') 'explicit analysis BAT dry-run'
+    $output=& $launcher --analyze --clean --dry-run
+    Assert ($LASTEXITCODE -eq 2) 'conflicting BAT modes rejected'
+    $output=& $launcher --unknown --dry-run
+    Assert ($LASTEXITCODE -eq 2) 'unknown BAT mode rejected'
+    $output=& $launcher --analyze
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'RAMCleaner v1\.7\.0') 'real read-only analysis BAT entry point'
     $output=& $launcher --silent --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Standby') 'silent BAT dry-run'
     $q=[char]34
