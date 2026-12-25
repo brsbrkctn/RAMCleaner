@@ -1,89 +1,50 @@
-# RAMCleaner ⚡
+# RAMCleaner
 
-**RAMCleaner**, Windows 10 ve Windows 11 için geliştirilmiş, harici hiçbir üçüncü parti yazılım veya kütüphaneye ihtiyaç duymayan (**sıfır bağımlılık**), açık kaynaklı bir RAM önbelleği ve sistem performansı optimizasyon aracıdır.
+Windows 10 ve 11 için sıfır bağımlılıkla çalışan açık kaynaklı bellek bakım aracı. Windows ile gelen PowerShell 5.1 ve yerel API'leri kullanır.
 
-Batch, PowerShell ve doğrudan yerel C# Win32 API (`ntdll.dll`, `advapi32.dll`, `kernel32.dll`) çağrıları ile doğrudan Windows bellek yöneticisiyle iletişim kurarak çalışır.
+## Kullanım
 
----
+**v1.6.0 kaynak kodu**: Varsayılan işlem yalnızca Standby List temizliğidir. DNS, pano, geçici dosyalar, çalışma kümeleri ve Modified List kendiliğinden değiştirilmez. Başarı, Windows'un işlemi kabul ettiğini ifade eder; daha yüksek FPS veya sistem hızını garanti etmez. Windows normalde bekleme belleğini gerektiğinde yeniden kullanır; temizlemek önbellek isabetlerini azaltabilir. Sorununuz yoksa düzenli bellek temizliği gerekli değildir.
 
-## ✨ Öne Çıkan Özellikler
+- Kararlı paketleri [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin ve ZIP dosyasını çıkarın. v1.6.0 bu kaynak değişiklikleri yayınlandığında paketlenecektir; repodaki eski ZIP ve mevcut release kendiliğinden güncellenmez.
+- `RAM_Temizle.bat`: yönetici izni isteyerek standart görünümü açar.
+- `CreateDesktopShortcut.bat`: yönetici yetkili masaüstü kısayolu oluşturur.
+- `RAM_Temizle.bat --silent`: Standby List işlemi ve kısa masaüstü bildirimi.
+- `RAM_Temizle.bat --dry-run`: UAC, ağ isteği ya da temizlik olmadan yalnızca işlem planını gösterir.
+- `OtoTemizle_Kur.bat`: mevcut görev varsa yeniler, yalnızca görevi oluşturan yönetici kullanıcının oturumu açıldığında Standby işlemi yapar. Kaldırmak için `OtoTemizle_Kaldir.bat`. Eski kurulumları güncel dosyalarla yeniden kurun. Görevin Son Çalıştırma Sonucu alanı 0 (başarı), 1 (işlem hatası), 2 (geçersiz seçenek) kodlarını gösterir. Görev oluşturma gerçek bellek temizliğinin başarılı olduğunu garanti etmez; dosyalar taşınırsa görevi yeniden kurun. Güvendiğiniz ayrı bir klasörden çalıştırın; yönetici yetkili görev o klasördeki betiği çalıştırır.
 
-- **🔄 Akıllı Kendi Kendini Güncelleme (In-Place Auto-Update)**: Program her açıldığında GitHub API üzerinden yeni sürüm olup olmadığını ~0.3 saniyede arka planda sessizce kontrol eder; yeni sürüm varsa en güncel paketi indirip dosyalarını otomatik günceller. İnternet yoksa veya yavaşsa kullanıcıyı asla bekletmeden anında mevcut sürümle temizliği başlatır.
-- **🛡️ Anti-Freeze (QuickEdit Bloke) Donma Koruması**: Konsol penceresinde herhangi bir yere tıklandığında veya fare sürüklendiğinde Windows'un metin seçim moduna girip programın iş parçacığını askıya almasını (dondurmasını) yerel Win32 Console API (`SetConsoleMode`) ile engeller.
-- **⚡ Çift Pencere ve Gecikme Önleme**: Masaüstü kısayolu doğrudan yerel `RunAsAdministrator` bayrağı ile oluşturularak açılıştaki gereksiz boş CMD bekleme ekranını tamamen ortadan kaldırır.
-- **🚀 Yerel Standby List & Önbellek Purge**: Windows NT çekirdek API'si (`ntdll.dll!NtSetSystemInformation`) ve `SeProfileSingleProcessPrivilege` ayrıcalığı ile Windows Standby Memory ve Modified Page List alanlarını diske yük bindirmeden doğrudan sıfırlar.
-- **📊 Görsel ASCII RAM Kapasite Göstergesi**: Optimizasyon öncesi ve sonrası bellek doluluk oranını terminal üzerinde grafiksel bar ile (`[######--------------] %30`) anlık olarak gösterir.
-- **🔔 Windows Masaüstü Bildirimi (Toast Notification)**: Temizlik tamamlandığında sağ alt köşeden serbest bırakılan RAM miktarını gösteren yerel Windows bildirimi sunar.
-- **🌐 DNS Ağ Önbelleği Sıfırlama**: `ipconfig /flushdns` komutu ile ağ soket önbelleğini temizler, bağlantı gecikmelerini ve takılmaları azaltır.
-- **🗑️ Geçici Dosyalar Temizliği**: `%TEMP%` ve `C:\Windows\Temp` dizinlerindeki çöp dosyaları güvenle siler.
-- **📋 Pano (Clipboard) Boşaltma**: Hafızada asılı kalan pano kopyalama verilerini sıfırlar.
-- **🖤 Şık Siyah Terminal Teması & ASCII Logo**: Mavi ekran yanıp sönmesi olmadan doğrudan siyah arka plan ve okunaklı 16pt Consolas fontuyla açılır.
-- **🤫 Sessiz Arka Plan Modu (`--silent`)**: Konsol penceresi açılmadan arka planda sessizce çalıştırılabilme desteği.
-- **⏰ Tek Tıkla Otomatik Zamanlayıcı**: Bilgisayar her açıldığında arka planda otomatik temizlik yapacak Windows Görev Zamanlayıcısı betiği (`OtoTemizle_Kur.bat`).
-- **🔐 Otomatik Yönetici Yetkisi (UAC)**: Yönetici haklarını tek adımda, sonsuz döngü korumasıyla otomatik olarak talep eder.
+### Gelişmiş seçenekler
 
----
+Komutları betiğin klasöründeki Windows PowerShell 5.1 üzerinden çalıştırın. Bellek işlemleri yönetici izni gerektirir. `-SkipUpdate` çevrimiçi sürüm bildirimini kapatır. Güncelleme denetimi yalnızca yeni sürümü bildirir; hiçbir dosya indirmez, değiştirmez veya çalıştırmaz.
 
-## 🛠️ Nasıl Çalışır?
+```powershell
+# Sadece bellek durumunu oku; yönetici gerekmez
+.\ClearMemory.ps1 -NoMemory -SkipUpdate
 
-Windows Bellek Yöneticisi, açılan dosya ve uygulamaları daha sonra hızlı açmak için **Standby List** (Bekleme Belleği) üzerinde tutar. Zamanla bu alanlar gigabaytlarca boyuta ulaşarak şişebilir ve özellikle yüksek bellek gerektiren oyunlarda veya ağır programlarda ani takılmalara (stuttering) ve FPS düşüşlerine yol açabilir.
+# Sadece kullanıcıya ait standart Temp klasörünün önizlemesi
+.\ClearMemory.ps1 -NoMemory -PreviewTemp -SkipUpdate
 
-`RAMCleaner` hafif, dengeli ve ultra hızlı bir optimizasyon uygular:
-1. **Otomatik Güncelleme:** GitHub API ile yeni sürüm kontrol edilir, varsa otomatik güncellenir.
-2. **DNS Ağ Önbelleği:** DNS çözümleyici önbelleğini sıfırlar.
-3. **Geçici Dosyalar:** Sistem ve kullanıcı temp klasörlerini temizler.
-4. **Pano Hafızası:** Pano belleğini boşaltır.
-5. **RAM Standby Purge:** `ntdll.dll` çekirdek çağrısıyla beklemedeki tüm RAM önbelleğini ve modified listeleri anında serbest bırakır.
+# Normal (yönetici OLMAYAN) PowerShell: en az 7 gün değişmemiş üst seviye dosyaları sil
+.\ClearMemory.ps1 -NoMemory -CleanTemp -TempAgeDays 7 -SkipUpdate
 
----
+# İsteğe bağlı, yalnızca belirli bir ağ sorununu giderirken DNS temizle
+.\ClearMemory.ps1 -NoMemory -FlushDns -SkipUpdate
 
-## 🚀 Kurulum ve Kullanım
+# İsteğe bağlı pano temizliği; sessiz modda yasak
+.\ClearMemory.ps1 -NoMemory -ClearClipboard -SkipUpdate
 
-### Hızlı Başlangıç
-1. En son sürümü [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin (`RAMCleaner-v1.5.1.zip`).
-2. Zip arşivini istediğiniz bir klasöre çıkartın.
-3. `CreateDesktopShortcut.bat` dosyasını çalıştırarak masaüstünüze yönetici yetkili kısayolu oluşturun.
-4. Masaüstündeki `RAM Temizle` kısayoluna çift tıklayarak tek tıkla RAM'inizi ferahlatın!
-
-### Komut Satırından Çalıştırma
-```cmd
-# Standart görsel arayüz modu
-RAM_Temizle.bat
-
-# Sessiz arka plan modu (yalnızca masaüstü bildirimi verir)
-RAM_Temizle.bat --silent
+# Gelişmiş bellek işlemleri (yönetici; disk yazımı veya sonraki sayfa hatalarını artırabilir)
+.\ClearMemory.ps1 -EmptyWorkingSets -FlushModified -SkipUpdate
 ```
 
-### Otomatik Zamanlayıcı Kurulumu
-- **Kurmak için:** `OtoTemizle_Kur.bat` dosyasını çalıştırın *(Her kullanıcı girişinde arka planda sessiz optimizasyon yapar)*.
-- **Kaldırmak için:** `OtoTemizle_Kaldir.bat` dosyasını çalıştırarak zamanlanmış görevi silebilirsiniz.
+Temp temizliği yalnızca normal yetkili kullanıcının standart LocalAppData\Temp dizinindeki doğrudan dosyalara uygulanır. Alt dizinler, yeniden ayrıştırma noktaları (junction/symlink dahil), yakın zamanda değiştirilmiş dosyalar ve sistem Temp dizini temizlenmez. Önizleme önerilir. Kullanımdaki, korumalı veya silinemeyen dosyalar başarısız olarak sayılır. Raporlanan baytlar silinen dosyaların mantıksal boyutudur, disk alanı garantisi değildir.
 
----
+## Doğrulama
 
-## 📂 Proje Yapısı
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\Test-RAMCleaner.ps1` komutu planı, hata bildirimini, native C# derlemesini ve izole geçici dosya senaryolarını sınar. GitHub PR kontrolleri gerçek sistem belleğini, DNS'i, panoyu veya Görev Zamanlayıcı kayıtlarını değiştirmez. Gerçek native işlem performansı ayrıca kontrollü Windows ortamında ölçülmelidir.
 
-```
-RAMCleaner/
-├── RAM_Temizle.bat           # Otomatik UAC ve başlatıcı betik
-├── ClearMemory.ps1           # Görsel motor, Win32 NT Kernel RAM temizleyici ve otomatik güncelleyici
-├── CreateDesktopShortcut.bat # Masaüstü kısayol oluşturma aracı
-├── OtoTemizle_Kur.bat        # Windows Görev Zamanlayıcı görev kurulum aracı
-├── OtoTemizle_Kaldir.bat     # Windows Görev Zamanlayıcı görev kaldırma aracı
-├── README.md                 # Proje dokümantasyonu
-├── CHANGELOG.md              # Sürüm geçmişi ve değişiklik notları
-└── LICENSE                   # MIT Lisansı
-```
+Microsoft kaynakları: [Working Set](https://learn.microsoft.com/en-us/windows/win32/memory/working-set), [RAMMap](https://learn.microsoft.com/en-us/sysinternals/downloads/rammap), [ipconfig](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/ipconfig).
 
----
+## Lisans
 
-## 📋 Gereksinimler
-
-- **İşletim Sistemi**: Windows 10 veya Windows 11 (64-bit)
-- **Yetki**: Yönetici İzni (UAC penceresi otomatik olarak istenir)
-- **Bağımlılık**: Yok (Windows ile gelen yerel PowerShell 5.1 ve dahili API'ler kullanılır)
-
----
-
-## 📄 Lisans
-
-Bu proje [MIT Lisansı](LICENSE) kapsamında lisanslanmıştır.
+[MIT](LICENSE).
