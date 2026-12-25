@@ -5,8 +5,6 @@ set "RAMCLEANER_SCRIPT=%~dp0ClearMemory.ps1"
 set "RAMCLEANER_MODE="
 set "RAMCLEANER_ELEVATED=0"
 set "RAMCLEANER_DRY=0"
-set "RAMCLEANER_PAUSE=0"
-if "%~1"=="" set "RAMCLEANER_PAUSE=1"
 
 :parse
 if "%~1"=="" goto :parsed
@@ -46,7 +44,8 @@ shift
 goto :parse
 
 :parsed
-if not defined RAMCLEANER_MODE set "RAMCLEANER_MODE=Analyze"
+if not defined RAMCLEANER_MODE set "RAMCLEANER_MODE=Auto"
+if /i "%RAMCLEANER_MODE%"=="Auto" goto :auto
 if /i "%RAMCLEANER_MODE%"=="Analyze" goto :analysis
 if /i "%RAMCLEANER_MODE%"=="CheckUpdate" goto :update
 if /i "%RAMCLEANER_MODE%"=="InstallUpdate" goto :update
@@ -56,22 +55,18 @@ if "%RAMCLEANER_DRY%"=="1" goto :dry
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $p=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); $q=[char]34; $argsLine='-NoProfile -ExecutionPolicy Bypass -File '+$q+$env:RAMCLEANER_SCRIPT+$q+' '+$env:RAMCLEANER_MODE; $style='Normal'; if($env:RAMCLEANER_MODE){$style='Hidden';$argsLine='-WindowStyle Hidden '+$argsLine}; if($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { $child=Start-Process powershell.exe -ArgumentList $argsLine -WindowStyle $style -Wait -PassThru } else { if($env:RAMCLEANER_ELEVATED -eq '1'){throw 'Administrator required'}; $child=Start-Process powershell.exe -ArgumentList $argsLine -WindowStyle $style -Verb RunAs -Wait -PassThru }; exit $child.ExitCode } catch { Write-Error $_; exit 1 }"
 exit /b %errorlevel%
 
+:auto
+if "%RAMCLEANER_DRY%"=="1" goto :autodry
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Auto
+exit /b %errorlevel%
+:autodry
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Auto -DryRun
+exit /b %errorlevel%
+
 :analysis
 if "%RAMCLEANER_DRY%"=="1" goto :analysisdry
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Analyze
-set "RAMCLEANER_RESULT=%errorlevel%"
-if not "%RAMCLEANER_PAUSE%"=="1" exit /b %RAMCLEANER_RESULT%
-choice /C 123 /N /M "1 - Cikis   2 - Standby temizligi   3 - Guvenli guncelleme: "
-if "%errorlevel%"=="3" (
-    set "RAMCLEANER_MODE=CheckUpdate"
-    goto :update_menu
-)
-if "%errorlevel%"=="2" (
-    set "RAMCLEANER_MODE=Clean"
-    set "RAMCLEANER_PAUSE=0"
-    goto :parsed
-)
-exit /b %RAMCLEANER_RESULT%
+exit /b %errorlevel%
 
 :analysisdry
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Analyze -DryRun
@@ -80,18 +75,6 @@ exit /b %errorlevel%
 :dry
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -DryRun %RAMCLEANER_MODE%
 exit /b %errorlevel%
-
-:update_menu
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -CheckUpdate
-set "RAMCLEANER_RESULT=%errorlevel%"
-if not "%RAMCLEANER_RESULT%"=="0" goto :update_done
-choice /C 12 /N /M "1 - Cikis   2 - Yeni surumu ayri klasore indir (varsa): "
-if not "%errorlevel%"=="2" goto :update_done
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -InstallUpdate
-set "RAMCLEANER_RESULT=%errorlevel%"
-:update_done
-pause
-exit /b %RAMCLEANER_RESULT%
 
 :update
 if "%RAMCLEANER_DRY%"=="1" goto :updatedry

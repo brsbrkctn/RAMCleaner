@@ -1,4 +1,4 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 $script=Join-Path $repo 'ClearMemory.ps1'
 function Assert($Condition, [string]$Message) {
@@ -30,6 +30,31 @@ Assert ((Get-MemoryAssessment 16GB 8GB 90 100).State -eq 'High') '90 percent com
 Assert ((Get-MemoryAssessment 16GB 8GB 110 100).CommitPercent -eq 110) 'commit beyond limit not clamped'
 Assert ((Get-MemoryAssessment 16GB 8GB 0 100).CommitKnown) 'zero commit is valid'
 Assert (-not (Get-MemoryAssessment 16GB 8GB 10 0).CommitKnown) 'invalid commit limit'
+
+$normal=Get-MemoryAssessment 16GB 8GB 10GB 32GB
+$normal.StandbyBytes=1GB
+$high=Get-MemoryAssessment 16GB 400MB 10GB 32GB
+$high.StandbyBytes=200MB
+$commitOnly=Get-MemoryAssessment 16GB 8GB 31GB 32GB
+$commitOnly.StandbyBytes=1GB
+$missing=Get-MemoryAssessment 16GB 400MB
+$missing.StandbyBytes=200MB
+Assert (-not (Test-AutoStandby $normal)) 'normal: no automatic standby'
+Assert (-not (Test-AutoStandby $commitOnly)) 'commit-only: no automatic standby'
+Assert (-not (Test-AutoStandby $missing)) 'missing telemetry: no automatic standby'
+Assert (-not (Test-AutoStandby $null)) 'missing snapshot: no automatic standby'
+Assert (Test-AutoStandby $high) 'physical pressure and meaningful standby: eligible'
+$script:autoCalls=0
+Assert (Invoke-AutoStandby -Measure { $normal } -Maintain { $script:autoCalls++; 'mock' }) 'normal recheck skips'
+Assert ($script:autoCalls -eq 0) 'normal never calls maintenance'
+Assert (Invoke-AutoStandby -Measure { $high } -Maintain { $script:autoCalls++; 'mock' }) 'high pressure mock maintenance'
+Assert ($script:autoCalls -eq 1) 'exactly one mocked maintenance'
+$high.StandbyBytes=64MB
+Assert (-not (Test-AutoStandby $high)) 'tiny standby skipped'
+$high.StandbyBytes=1GB
+Assert (-not (Test-AutoStandby $high)) 'inconsistent standby skipped'
+$high.StandbyBytes=200MB
+Assert (-not (Invoke-AutoStandby -Measure { $high } -Maintain { throw 'simulated denial' })) 'automatic failure visible'
 
 Assert ((@(Get-CleaningPlan) -join ',') -eq 'Standby') 'default standby only'
 Assert ((@(Get-CleaningPlan -Silent) -join ',') -eq 'Standby') 'silent standby only'
@@ -142,6 +167,38 @@ try {
     Assert ((Get-ChildItem -LiteralPath $target -File).Count -eq 8) 'atomic install complete'
     Assert ([IO.File]::ReadAllText($marker) -eq 'preserve') 'old installation preserved'
     Assert-Throws { Install-VerifiedPackage $packageBytes $package $managed } 'existing version never overwritten'
+    $activationRoot=Join-Path $fixture 'activation'
+    $null=Set-VerifiedActivation $packageBytes $package $activationRoot
+    Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.0') 'verified activation selected'
+    $launcher=Install-StableLauncher $activationRoot $packageBytes $package
+    Assert (Test-Path -LiteralPath $launcher -PathType Leaf) 'stable launcher fixture created'
+    $newBytes=New-TestPackageBytes -ScriptVersion '9.9.1'
+    $newPackage=$package.Clone();$newPackage.Tag='v9.9.1';$newPackage.Version=[version]'9.9.1';$newPackage.Size=$newBytes.Length;$newPackage.Hash=Get-ByteHash $newBytes
+    $null=Set-VerifiedActivation $newBytes $newPackage $activationRoot
+    Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.1') 'next activation selected'
+    Assert (Test-Path -LiteralPath (Join-Path $activationRoot 'active.previous.json')) 'previous activation preserved'
+    $null=Set-VerifiedActivation $newBytes $newPackage $activationRoot
+    $repeatFallback=[IO.File]::ReadAllText((Join-Path $activationRoot 'active.previous.json'))|ConvertFrom-Json
+    Assert ($repeatFallback.Tag -eq 'v9.9.0') 'same verified activation does not consume rollback'
+
+    Assert-Throws { Set-VerifiedActivation $packageBytes $package $activationRoot } 'activation downgrade rejected'
+    $tampered=Join-Path (Join-Path $activationRoot 'versions/v9.9.1') 'ClearMemory.ps1'
+    [IO.File]::AppendAllText($tampered,'tamper')
+    Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.0') 'tampered payload falls back safely'
+    Assert-Throws { Set-VerifiedActivation $newBytes $newPackage $activationRoot } 'tampered existing payload never overwritten'
+    Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.0') 'failed install keeps verified fallback'
+    $thirdBytes=New-TestPackageBytes -ScriptVersion '9.9.2'
+    $third=$newPackage.Clone();$third.Tag='v9.9.2';$third.Version=[version]'9.9.2';$third.Size=$thirdBytes.Length;$third.Hash=Get-ByteHash $thirdBytes
+    $null=Set-VerifiedActivation $thirdBytes $third $activationRoot
+    Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.2') 'third version recovers corrupt current pointer'
+    $fallback=[IO.File]::ReadAllText((Join-Path $activationRoot 'active.previous.json'))|ConvertFrom-Json
+    Assert ($fallback.Tag -eq 'v9.9.0') 'corrupt current did not overwrite good fallback'
+    $lockPath=Join-Path $activationRoot '.activation.lock'
+    $held=[IO.File]::Open($lockPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try { Assert-Throws { Set-VerifiedActivation $thirdBytes $third $activationRoot } 'concurrent activation refused' } finally { $held.Dispose() }
+    Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.2') 'concurrent failure retained active'
+
+
 
     $old=Join-Path $fixture 'old [literal].tmp'
     $fresh=Join-Path $fixture 'fresh.tmp'
@@ -170,7 +227,7 @@ try {
     foreach ($name in @('ClearMemory.ps1','RAM_Temizle.bat','OtoTemizle_Kur.bat')) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $copy }
     $launcher=Join-Path $copy 'RAM_Temizle.bat'
     $output=& $launcher --dry-run
-    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Analysis') 'default BAT dry-run entry point'
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Classic automatic analysis') 'default BAT dry-run entry point'
     $output=& $launcher --clean --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Standby') 'explicit clean BAT dry-run'
     $output=& $launcher --analyze --dry-run
@@ -180,7 +237,7 @@ try {
     $output=& $launcher --unknown --dry-run
     Assert ($LASTEXITCODE -eq 2) 'unknown BAT mode rejected'
     $output=& $launcher --analyze
-    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'RAMCleaner v1\.7\.0') 'real read-only analysis BAT entry point'
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'v1\.7\.1' -and ($output -join ' ').Contains('github.com/brsbrkctn')) 'real read-only analysis BAT entry point'
     $output=& $launcher --check-update --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Verified update') 'update check dry-run'
     $output=& $launcher --install-update --dry-run
