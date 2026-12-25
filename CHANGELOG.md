@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.2] - 2026-12-25
+
+- Restored useful classic startup diagnostics: RAM hardware, grouped private memory, usage bar, commit pressure, bounded user temp/cache footprint, Windows Update download cache and recycle bin count/size.
+- Read-only footprint scan shows unknown or partial measurements accurately. No cache, log, recycle bin, clipboard, DNS or system files are removed automatically.
+- Added a safe read-only legacy updater handoff for bare SkipUpdate, with no maintenance, delegation or elevation.
+- Added aligned classic rows, explicit status and closing countdown for the new launcher while preserving the v1.7.1 retained launcher protocol and secure update flow.
+
 ## [1.7.1] - 2026-12-25
 
 - Restored the classic RAM CLEANER banner, developer credit, GitHub link, console font and QuickEdit protection.

@@ -1,11 +1,11 @@
 ﻿param(
-    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze, [switch]$Auto, [switch]$AutoElevated, [switch]$ActivePayload, [switch]$SetupLauncher, [switch]$CheckUpdate, [switch]$InstallUpdate,
+    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze, [switch]$Auto, [switch]$AutoElevated, [switch]$ActivePayload, [switch]$ParentOwnsCountdown, [switch]$SetupLauncher, [switch]$CheckUpdate, [switch]$InstallUpdate,
     [switch]$NoMemory, [switch]$EmptyWorkingSets, [switch]$FlushModified,
     [switch]$PreviewTemp, [switch]$CleanTemp,
     [ValidateRange(7,3650)][int]$TempAgeDays = 7,
     [switch]$FlushDns, [switch]$ClearClipboard, [switch]$FunctionsOnly
 )
-$Version = '1.7.1'
+$Version = '1.7.2'
 
 $sourceFont = @"
 using System;
@@ -223,6 +223,160 @@ function Get-TopPrivateBytes {
     } catch { return @() }
 }
 
+
+# Read-only Shell API: no empty-recycle-bin entry point is imported.
+$sourceRecycleQuery = @"
+using System;
+using System.Runtime.InteropServices;
+public static class RecycleBinQuery {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Info { public int Size; public long Bytes; public long Items; }
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+    private static extern int SHQueryRecycleBin(string root, ref Info info);
+    public static Info Read() {
+        Info data=new Info();
+        data.Size=Marshal.SizeOf(typeof(Info));
+        int hr=SHQueryRecycleBin(null,ref data);
+        if(hr!=0) throw new COMException("Recycle bin query failed",hr);
+        if(data.Bytes<0 || data.Items<0) throw new InvalidOperationException();
+        return data;
+    }
+}
+"@
+function Get-RecycleSummary {
+    try {
+        if (-not ('RecycleBinQuery' -as [type])) { Add-Type -TypeDefinition $sourceRecycleQuery -ErrorAction Stop }
+        $r=[RecycleBinQuery]::Read()
+        return @{Files=[long]$r.Items;Bytes=[long]$r.Bytes}
+    } catch { return $null }
+}
+
+function Format-ByteSize {
+    param([double]$Bytes)
+    $inv=[Globalization.CultureInfo]::InvariantCulture
+    if ($Bytes -lt 0) { return 'Ölçülemedi' }
+    if ($Bytes -ge 1GB) { return (($Bytes/1GB).ToString('0.00',$inv)+' GB') }
+    if ($Bytes -ge 1MB) { return (($Bytes/1MB).ToString('0.0',$inv)+' MB') }
+    if ($Bytes -ge 1KB) { return (($Bytes/1KB).ToString('0',$inv)+' KB') }
+    return ($Bytes.ToString('0',$inv)+' B')
+}
+
+# Lazy, bounded enumeration of metadata only; never read file contents.
+function Get-CacheFootprint {
+    param([string[]]$Roots,[ValidateRange(1,10000)][int]$MaxEntries=1200,
+        [ValidateRange(1,5000)][int]$MaxMilliseconds=300,
+        [switch]$DirectOnly,[datetime]$OlderThan=[datetime]::MaxValue)
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    $result=@{Bytes=[long]0;Files=[long]0;Entries=0;Partial=$false;Found=$false}
+    $stack=New-Object 'System.Collections.Generic.Stack[string]'
+    foreach($root in $Roots) {
+        try {
+            if ([string]::IsNullOrWhiteSpace($root)) { $result.Partial=$true;continue }
+            $item=Get-Item -LiteralPath $root -Force -ErrorAction Stop
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $result.Partial=$true;continue }
+            Assert-NoReparsePath $item.FullName
+            $stack.Push($item.FullName)
+            $result.Found=$true
+        } catch [System.Management.Automation.ItemNotFoundException] {} catch { $result.Partial=$true }
+    }
+    while($stack.Count -gt 0) {
+        if($clock.ElapsedMilliseconds -ge $MaxMilliseconds -or $result.Entries -ge $MaxEntries) { $result.Partial=$true;break }
+        $dir=$stack.Pop()
+        $iterator=$null
+        try {
+            Assert-NoReparsePath $dir
+            $iterator=[IO.Directory]::EnumerateFileSystemEntries($dir).GetEnumerator()
+            while($iterator.MoveNext()) {
+                if($clock.ElapsedMilliseconds -ge $MaxMilliseconds -or $result.Entries -ge $MaxEntries) { $result.Partial=$true;break }
+                $result.Entries++
+                try {
+                    $info=Get-Item -LiteralPath $iterator.Current -Force -ErrorAction Stop
+                    if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) { $result.Partial=$true;continue }
+                    if ($info.PSIsContainer) { if(-not $DirectOnly) { $stack.Push($info.FullName) } }
+                    elseif ($info.LastWriteTimeUtc -lt $OlderThan) { $result.Files++;$result.Bytes+=[long]$info.Length }
+                } catch { $result.Partial=$true }
+            }
+        } catch { $result.Partial=$true }
+        finally { if($iterator -is [IDisposable]) { $iterator.Dispose() } }
+        if($result.Entries -ge $MaxEntries -or $clock.ElapsedMilliseconds -ge $MaxMilliseconds) { $result.Partial=$true;break }
+    }
+    return $result
+}
+
+function Format-CacheFootprint {
+    param($Result)
+    if($null -eq $Result) { return 'Ölçülemedi' }
+    if(-not $Result.Found) { if($Result.Partial) { return 'Ölçülemedi' }; return 'Bulunamadı' }
+    $value=Format-ByteSize $Result.Bytes
+    if($Result.Partial) { return "En az $value (kısmi tarama)" }
+    return "$value / $($Result.Files) dosya"
+}
+
+function Format-TopProcesses {
+    param($Items,[int]$MaxWidth=47)
+    $parts=@()
+    foreach($row in @($Items)) {
+        if($null -eq $row -or -not $row.Key -or $row.Value -le 0) { continue }
+        $name=[string]$row.Key -replace '[\x00-\x1F\x7F]','?'
+        if($name.Length -gt 16) { $name=$name.Substring(0,13)+'...' }
+        $parts+=("$name ("+(Format-ByteSize $row.Value)+")")
+    }
+    if($parts.Count -eq 0) { return 'Ölçülemedi' }
+    $lines=@();$line=''
+    foreach($part in $parts) {
+        $next=if($line){"$line | $part"}else{$part}
+        if($line -and $next.Length -gt $MaxWidth) { $lines+=$line;$line=$part } else { $line=$next }
+    }
+    if($line) { $lines+=$line }
+    return $lines
+}
+
+function Get-ClassicDiagnostics {
+    $local=[Environment]::GetFolderPath('LocalApplicationData')
+    $userTemp=$null
+    try { $userTemp=Get-UserTempRoot } catch {}
+    $temp=if($userTemp) { Get-CacheFootprint @($userTemp) -DirectOnly -OlderThan ([datetime]::UtcNow.AddDays(-7)) } else {$null}
+    $update=Get-CacheFootprint @((Join-Path $env:SystemRoot 'SoftwareDistribution\Download'))
+    $gpu=Get-CacheFootprint @((Join-Path $local 'D3DSCache'),(Join-Path $local 'NVIDIA\DXCache'),(Join-Path $local 'NVIDIA\GLCache'),(Join-Path $local 'AMD\DxCache'),(Join-Path $local 'AMD\GLCache'),(Join-Path $local 'AMD\DxcCache'))
+    $wer=Get-CacheFootprint @((Join-Path $local 'CrashDumps'),(Join-Path $local 'Microsoft\Windows\WER\ReportArchive'),(Join-Path $local 'Microsoft\Windows\WER\ReportQueue'))
+    $pending=$false
+    try { $pending=(Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') } catch {}
+    return @{Hardware=@(Get-ReadOnlyHardware);Top=@(Get-TopPrivateBytes);Temp=$temp;Update=$update;GPU=$gpu;WER=$wer;Recycle=(Get-RecycleSummary);PendingReboot=$pending}
+}
+
+
+function Get-ConsoleWidth {
+    if ([Console]::IsOutputRedirected) { return 100 }
+    try { return [Math]::Max(40,$Host.UI.RawUI.WindowSize.Width) } catch { return 100 }
+}
+function Write-ClassicRow {
+    param([string]$Label,[string]$Text,[ConsoleColor]$Color='Gray',[int]$Width=(Get-ConsoleWidth))
+    $prefix='  '+$Label.PadRight(26)+' : '
+    $available=[Math]::Max(9,$Width-$prefix.Length-1)
+    $rest=$Text
+    do {
+        $len=[Math]::Min($available,$rest.Length)
+        if ($rest.Length -gt $len) {
+            $split=$rest.LastIndexOf(' ',$len-1)
+            if ($split -gt 0) { $len=$split }
+        }
+        Write-Host $prefix -NoNewline -ForegroundColor Gray
+        Write-Host $rest.Substring(0,$len) -ForegroundColor $Color
+        $rest=$rest.Substring($len).TrimStart()
+        $prefix=' '*$prefix.Length
+    } while($rest.Length -gt 0)
+}
+function Write-ClosingCountdown {
+    param([ValidateRange(1,10)][int]$Seconds=8,[scriptblock]$Delay={param($n) Start-Sleep -Seconds $n},[switch]$Force)
+    if(-not $Force -and ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected)) { return }
+    Write-Host ''
+    for($n=$Seconds;$n -gt 0;$n--) {
+        Write-Host ([string][char]13+"  Pencere $n saniye sonra otomatik kapanacak... ") -NoNewline -ForegroundColor DarkGray
+        & $Delay 1
+    }
+    Write-Host ''
+}
+
 function Write-ClassicHeader {
     try {
         $Host.UI.RawUI.BackgroundColor = 'Black'
@@ -234,18 +388,26 @@ function Write-ClassicHeader {
         Clear-Host
     } catch {}
     Write-Host ""
-    Write-Host "  ██████╗   █████╗  ███╗   ███╗     ██████╗ ██╗     ███████╗  █████╗  ███╗   ██╗ ███████╗ ██████╗ " -ForegroundColor Cyan
-    Write-Host "  ██╔══██╗ ██╔══██╗ ████╗ ████║    ██╔════╝ ██║     ██╔════╝ ██╔══██╗ ████╗  ██║ ██╔════╝ ██╔══██╗" -ForegroundColor Cyan
-    Write-Host "  ██████╔╝ ███████║ ██╔████╔██║    ██║      ██║     █████╗   ███████║ ██╔██╗ ██║ █████╗   ██████╔╝" -ForegroundColor Cyan
-    Write-Host "  ██╔══██╗ ██╔══██╗ ██║╚██╔╝██║    ██║      ██║     ██╔══╝   ██╔══██╗ ██║╚██╗██║ ██╔══╝   ██╔══██╗" -ForegroundColor Cyan
-    Write-Host "  ██║  ██║ ██║  ██║ ██║ ╚═╝ ██║    ╚██████╗ ███████╗███████╗ ██║  ██║ ██║ ╚████║ ███████╗ ██║  ██║" -ForegroundColor Cyan
-    Write-Host "  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═╝     ╚═╝     ╚═════╝ ╚══════╝╚══════╝ ╚═╝  ╚═╝ ╚═╝  ╚═══╝ ╚══════╝ ╚═╝  ╚═╝" -ForegroundColor Cyan
+    if ((Get-ConsoleWidth) -ge 100) {
+        Write-Host "  ██████╗   █████╗  ███╗   ███╗     ██████╗ ██╗     ███████╗  █████╗  ███╗   ██╗ ███████╗ ██████╗ " -ForegroundColor Cyan
+        Write-Host "  ██╔══██╗ ██╔══██╗ ████╗ ████║    ██╔════╝ ██║     ██╔════╝ ██╔══██╗ ████╗  ██║ ██╔════╝ ██╔══██╗" -ForegroundColor Cyan
+        Write-Host "  ██████╔╝ ███████║ ██╔████╔██║    ██║      ██║     █████╗   ███████║ ██╔██╗ ██║ █████╗   ██████╔╝" -ForegroundColor Cyan
+        Write-Host "  ██╔══██╗ ██╔══██╗ ██║╚██╔╝██║    ██║      ██║     ██╔══╝   ██╔══██╗ ██║╚██╗██║ ██╔══╝   ██╔══██╗" -ForegroundColor Cyan
+        Write-Host "  ██║  ██║ ██║  ██║ ██║ ╚═╝ ██║    ╚██████╗ ███████╗███████╗ ██║  ██║ ██║ ╚████║ ███████╗ ██║  ██║" -ForegroundColor Cyan
+        Write-Host "  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═╝     ╚═╝     ╚═════╝ ╚══════╝╚══════╝ ╚═╝  ╚═╝ ╚═╝  ╚═══╝ ╚══════╝ ╚═╝  ╚═╝" -ForegroundColor Cyan
+    } else {
+        Write-Host "  ####   ###  #   #      #### #     #####  ###  #   # ##### #### " -ForegroundColor Cyan
+        Write-Host "  #   # #   # ## ##      #    #     #     #   # ##  # #     #   #" -ForegroundColor Cyan
+        Write-Host "  ####  ##### # # #      #    #     ####  ##### # # # ####  #### " -ForegroundColor Cyan
+        Write-Host "  #  #  #   # #   #      #    #     #     #   # #  ## #     #  # " -ForegroundColor Cyan
+        Write-Host "  #   # #   # #   #      #### ##### ##### #   # #   # ##### #   #" -ForegroundColor Cyan
+    }
     Write-Host ""
     Write-Host "         B E L L E K   B A K I M I" -ForegroundColor Yellow
     Write-Host "                                   v$Version" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  [i] Barış Berke Çetin 2026  |  github.com/brsbrkctn" -ForegroundColor DarkGray
-    Write-Host "  ─────────────────────────────────────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+    Write-Host ("  "+("─" * [Math]::Min(93,((Get-ConsoleWidth)-3)))) -ForegroundColor DarkGray
     Write-Host ""
 }
 
@@ -582,16 +744,19 @@ function Set-VerifiedActivation {
 }
 
 function Invoke-AutomaticUpdate {
-    param([string]$Root,[scriptblock]$Latest={Get-LatestRelease},[scriptblock]$Download={param($Package) Invoke-UpdateFetch $Package.Url $Package.Size -Asset})
-    if (Test-Admin) { Write-Host '  [i] Güncelleme normal yetkili açılışta yapılır.' -ForegroundColor DarkGray; return }
+    param([string]$Root,[scriptblock]$Latest={Get-LatestRelease},[scriptblock]$Download={param($Package) Invoke-UpdateFetch $Package.Url $Package.Size -Asset},[scriptblock]$AdminCheck={Test-Admin})
+    if (& $AdminCheck) { Write-Host '  [i] Güncelleme normal yetkili açılışta yapılır.' -ForegroundColor DarkGray; return }
     try {
         $package=& $Latest
-        if (-not $package) { Write-Host '  [OK] En güncel kararlı sürüm.' -ForegroundColor Green; return }
+        if (-not $package) { Write-Host "  [OK] Sürüm Denetimi : v$Version (En güncel kararlı sürüm)" -ForegroundColor Green; return }
         $raw=& $Download $package
         $valid=Set-VerifiedActivation $raw $package $Root
         Write-Host "  [OK] $($valid.Tag) doğrulandı; sonraki açılışta kullanılacak." -ForegroundColor Green
     } catch {
-        Write-Host "  [i] Sürüm denetimi: $($_.Exception.Message)" -ForegroundColor Yellow
+        $detail=$_.Exception.Message
+        if($detail -match '^Bağlantı hatası:') { Write-Host "  [i] Sürüm Denetimi : v$Version (Çevrimdışı / bağlantı yok)" -ForegroundColor Yellow }
+        else { Write-Host "  [!] Sürüm Denetimi : mevcut v$Version korunuyor." -ForegroundColor Yellow }
+        Write-Host "      $detail" -ForegroundColor DarkGray
     }
 }
 
@@ -746,21 +911,47 @@ function Test-AutoStandby {
             $Info.StandbyBytes -le ($Info.FreeMB + 1) * 1MB)
 }
 
+
 function Write-AutoSummary {
-    param($Info)
+    param($Info,$Diagnostics=(Get-ClassicDiagnostics))
     Write-Host ''
-    Write-Host '  [*] Bellek Durumu' -ForegroundColor White
-    Write-RAMInfo 'RAM' $Info
-    if ($null -eq $Info) { Write-Host '  [!] Ölçüm alınamadı.' -ForegroundColor Yellow; return }
-    if ($Info.CommitKnown) { Write-Host "  Ayrılan bellek : $($Info.CommitPercent)% (commit)" -ForegroundColor Gray }
-    else { Write-Host '  Ayrılan bellek : Ölçüm alınamadı.' -ForegroundColor Yellow }
-    switch ($Info.State) {
-        'Normal' { Write-Host '  [OK] Bellek durumu normal.' -ForegroundColor Green }
-        'Watch' { Write-Host '  [i] Bellek kullanımı takip edilmeli.' -ForegroundColor Yellow }
-        'High' { Write-Host '  [!] Bellek baskısı yüksek.' -ForegroundColor Yellow }
-        default { Write-Host '  [i] Bellek ölçümü eksik.' -ForegroundColor Yellow }
-    }
+    Write-Host '  [*] Sistem & RAM Durumu' -ForegroundColor White
+    $hw=@($Diagnostics.Hardware)
+    $hardware=if($hw.Count -gt 0 -and $hw[0]){$hw -join ' + '}else{'Ölçülemedi'}
+    Write-ClassicRow 'Donanım' $hardware Cyan
+    $top=@(Format-TopProcesses $Diagnostics.Top)
+    Write-ClassicRow 'En çok özel bellek' $top[0] Cyan
+    for($i=1;$i -lt $top.Count;$i++){Write-ClassicRow '' $top[$i] Cyan}
+    Write-Host '  Özel bellek, fiziksel RAM kullanımı değildir.' -ForegroundColor DarkGray
+    if($Info) {
+        $filled=[int][Math]::Round([Math]::Min(100,[Math]::Max(0,$Info.Percent))/100*20)
+        $bar="[$('#' * $filled)$('-' * (20-$filled))] $($Info.Percent)%"
+        $used=Format-ByteSize (($Info.TotalMB-$Info.FreeMB)*1MB)
+        $total=Format-ByteSize ($Info.TotalMB*1MB)
+        Write-ClassicRow 'RAM kullanımı' "$bar ($used / $total)" Yellow
+        Write-ClassicRow 'Kullanılabilir RAM' (Format-ByteSize ($Info.FreeMB*1MB)) Cyan
+        if($Info.CommitKnown) { Write-ClassicRow 'Ayrılan bellek (commit)' "$($Info.CommitPercent)% (RAM + disk)" Gray }
+        else { Write-ClassicRow 'Ayrılan bellek (commit)' 'Ölçülemedi' Yellow }
+        $state=switch($Info.State){'Normal'{'Normal'}'Watch'{'Takip edilmeli'}'High'{'Yüksek baskı'}default{'Ölçüm eksik'}}
+        $color=if($Info.State -eq 'Normal'){'Green'}else{'Yellow'}
+        Write-ClassicRow 'Bellek durumu' $state $color
+    } else { Write-ClassicRow 'RAM kullanımı' 'Ölçülemedi' Yellow }
+
     Write-Host ''
+    Write-Host '  [*] Depolama Durumu (silinmedi)' -ForegroundColor White
+    Write-ClassicRow 'Geçici dosyalar (7+ gün)' (Format-CacheFootprint $Diagnostics.Temp)
+    $update=Format-CacheFootprint $Diagnostics.Update
+    if($Diagnostics.PendingReboot) { $update+=' - yeniden başlatma bekliyor' }
+    Write-ClassicRow 'Windows Update önbelleği' $update
+    Write-ClassicRow 'GPU & DirectX önbelleği' (Format-CacheFootprint $Diagnostics.GPU)
+    Write-ClassicRow 'Çökme ve hata raporları' (Format-CacheFootprint $Diagnostics.WER)
+    $bin=$Diagnostics.Recycle
+    $binText=if($null -eq $bin){'Ölçülemedi'}else{"$(Format-ByteSize $bin.Bytes) / $($bin.Files) öğe"}
+    Write-ClassicRow 'Geri Dönüşüm Kutusu' "$binText (korundu)"
+    Write-Host '  Ölçülen dosyaların tamamı silinebilir değildir.' -ForegroundColor DarkGray
+    Write-Host ''
+    Write-Host ('  '+('─' * [Math]::Min(93,((Get-ConsoleWidth)-3)))) -ForegroundColor DarkGray
+    Write-Host '  [*] Sonuç' -ForegroundColor White
 }
 
 function Invoke-AutoStandby {
@@ -778,7 +969,7 @@ function Invoke-AutoStandby {
 
 if ($FunctionsOnly) { return }
 if ($SetupLauncher) {
-    if ($Auto -or $AutoElevated -or $ActivePayload -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) { exit 2 }
+    if ($Auto -or $AutoElevated -or $ActivePayload -or $ParentOwnsCountdown -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) { exit 2 }
     if ($DryRun) { Write-Output 'DRY RUN: Verify stable launcher (no changes)'; exit 0 }
     try {
         if (Test-Admin) { throw 'Başlatıcıyı normal yetkiyle kurun.' }
@@ -826,7 +1017,19 @@ if ($SetupLauncher) {
         exit 0
     } catch { Write-Error $_; exit 1 }
 }
-if ($ActivePayload -and (-not $Auto -or $AutoElevated)) { exit 2 }
+if (($ActivePayload -and (-not $Auto -or $AutoElevated)) -or ($ParentOwnsCountdown -and -not ($ActivePayload -and $Auto))) { exit 2 }
+if ($SkipUpdate -and -not ($Auto -or $AutoElevated -or $ActivePayload -or $SetupLauncher -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard)) {
+    if($DryRun) { Write-Output 'DRY RUN: Legacy update handoff (read-only; no update or maintenance)'; exit 0 }
+    [Console]::OutputEncoding=[Text.Encoding]::UTF8
+    Write-ClassicHeader
+    Write-Host "  [i] Sürüm Denetimi : v$Version (Eski başlatıcıdan geçiş)" -ForegroundColor Cyan
+    Write-AutoSummary (Get-RAMInfo)
+    Write-Host '  [OK] Rapor hazır; hiçbir temizlik yapılmadı.' -ForegroundColor Green
+    Write-Host '  Sonraki kullanımda RAM_Temizle.bat dosyasını normal yetkiyle açın.' -ForegroundColor Gray
+    Write-ClosingCountdown
+    exit 0
+}
+
 function Request-StandbyMaintenance {
     param([string]$TrustedScript)
     # Only the retained, user-launched entry point can offer this explicit action.
@@ -859,39 +1062,50 @@ if ($Auto -or $AutoElevated) {
         if (-not (Test-Admin) -or $ActivePayload) { Write-Error 'Administrator required.'; exit 1 }
         Write-ClassicHeader
         $ok = Invoke-AutoStandby
-        Start-Sleep -Seconds 3
         if ($ok) { exit 0 } else { exit 1 }
     }
     if (-not (Test-Admin) -and -not $ActivePayload) {
         try {
             $active=Get-ActivePackage (Get-ManagedRoot)
             if ($active -and ([version]$active.Tag.Substring(1)) -gt [version]$Version) {
-                $childArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$active.Script,'-Auto','-ActivePayload')
+                $childArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$active.Script,'-Auto','-ActivePayload','-ParentOwnsCountdown')
                 if ($SkipUpdate) { $childArgs+='-SkipUpdate' }
                 & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @childArgs
                 $code=$LASTEXITCODE
                 if ($code -eq 0) { $code=Request-StandbyMaintenance $PSCommandPath }
-                Start-Sleep -Seconds 3
+                Write-ClosingCountdown
                 exit $code
             }
         } catch { Write-Host '  [!] Önceki başlatıcı kullanılacak; sürüm doğrulanamadı.' -ForegroundColor Yellow }
     }
     Write-ClassicHeader
     if (-not $SkipUpdate) {
-        Write-Host '  [*] Sürüm denetimi yapılıyor...' -ForegroundColor Cyan
+        Write-Host '  [*] Sürüm Denetimi : Kontrol ediliyor...' -ForegroundColor Cyan
         try { Invoke-AutomaticUpdate (Get-ManagedRoot) } catch { Write-Host '  [i] Güncelleme dizini doğrulanamadı.' -ForegroundColor Yellow }
     }
     $info = Get-RAMInfo
     Write-AutoSummary $info
     if (-not (Test-AutoStandby $info)) {
-        Write-Host '  [i] Ek bellek bakımı yapılmadı.' -ForegroundColor DarkGray
+        Write-Host '  [OK] Analiz tamamlandı; hiçbir dosya veya bellek silinmedi.' -ForegroundColor Green
+        if($Info -and $Info.State -eq 'Normal') { Write-Host '  [i] Ek bellek bakımı gerekli görünmüyor.' -ForegroundColor Gray }
         if ($null -ne $info -and $info.State -eq 'High') { Write-Host '  Kullanmadığınız programları kapatıp tekrar ölçün.' -ForegroundColor Gray }
-        if (-not $ActivePayload) { Start-Sleep -Seconds 3 }
+        if ($ActivePayload) {
+            if (-not $ParentOwnsCountdown -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected) {
+                for($n=5;$n -gt 0;$n--) {
+                    Write-Host ([string][char]13+"  Raporu okumak için $n saniye... ") -NoNewline -ForegroundColor DarkGray
+                    Start-Sleep -Seconds 1
+                }
+                Write-Host ''
+            }
+        } else { Write-ClosingCountdown }
         exit 0
     }
-    if ($ActivePayload) { exit 0 }
+    if ($ActivePayload) {
+        Write-Host '  [i] Uygun bakım seçeneği varsa ana başlatıcı soracaktır.' -ForegroundColor Cyan
+        exit 0
+    }
     $code=Request-StandbyMaintenance $PSCommandPath
-    Start-Sleep -Seconds 3
+    Write-ClosingCountdown
     exit $code
 }
 if ($CheckUpdate -or $InstallUpdate) {
@@ -978,7 +1192,7 @@ if (-not $Silent) {
 }
 # Preserve a brief result window for double-click users; never claim a speed gain.
 if (-not $Silent) {
-    Start-Sleep -Seconds 3
+    Write-ClosingCountdown
 } else {
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop

@@ -56,6 +56,17 @@ Assert (-not (Test-AutoStandby $high)) 'inconsistent standby skipped'
 $high.StandbyBytes=200MB
 Assert (-not (Invoke-AutoStandby -Measure { $high } -Maintain { throw 'simulated denial' })) 'automatic failure visible'
 
+
+Assert ((Format-ByteSize 1GB) -eq '1.00 GB') 'GB formatting'
+Assert ((Format-CacheFootprint $null) -eq 'Ölçülemedi') 'unknown cache not zero'
+Assert ((Format-CacheFootprint @{Found=$false;Partial=$false}) -eq 'Bulunamadı') 'missing cache not claim deletion'
+Assert ((Format-CacheFootprint @{Found=$true;Partial=$true;Bytes=512MB}) -match 'kısmi tarama') 'partial footprint labeled'
+$top=@(@{Key='Browser';Value=1GB},@{Key='VeryLongProcessNameExample';Value=512MB},@{Key='App';Value=100MB})
+$lines=@(Format-TopProcesses $top -MaxWidth 47)
+Assert (($lines -join ' ') -match 'Browser' -and ($lines -join ' ') -match 'App' -and @($lines|Where-Object {$_.Length -gt 47}).Count -eq 0) 'top groups retained and wrap'
+$script:countdownTicks=0
+Write-ClosingCountdown -Seconds 3 -Force -Delay {param($n) $script:countdownTicks+=$n}
+Assert ($script:countdownTicks -eq 3) 'countdown real durations via mock'
 Assert ((@(Get-CleaningPlan) -join ',') -eq 'Standby') 'default standby only'
 Assert ((@(Get-CleaningPlan -Silent) -join ',') -eq 'Standby') 'silent standby only'
 Assert ((@(Get-CleaningPlan -EmptyWorkingSets -FlushModified) -join ',') -eq 'WorkingSets,Modified,Standby') 'advanced memory opt-in'
@@ -197,6 +208,21 @@ try {
     $held=[IO.File]::Open($lockPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
     try { Assert-Throws { Set-VerifiedActivation $thirdBytes $third $activationRoot } 'concurrent activation refused' } finally { $held.Dispose() }
     Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.2') 'concurrent failure retained active'
+    $autoRoot=Join-Path $fixture 'automatic'
+    $script:networkCalls=0
+    Invoke-AutomaticUpdate $autoRoot -Latest {$script:networkCalls++;$package} -Download {param($p) $script:networkCalls++;return ,$packageBytes} -AdminCheck {$false}
+    Assert ((Get-ActivePackage $autoRoot).Tag -eq 'v9.9.0' -and $script:networkCalls -eq 2) 'normal standalone update stages verified activation'
+    Invoke-AutomaticUpdate $autoRoot -Latest {$null} -Download {throw 'download must not run'} -AdminCheck {$false}
+    Assert ((Get-ActivePackage $autoRoot).Tag -eq 'v9.9.0') 'current release stays in place'
+    Invoke-AutomaticUpdate $autoRoot -Latest {throw 'Bağlantı hatası: NameResolutionFailure.'} -Download {throw 'download must not run'} -AdminCheck {$false}
+    Assert ((Get-ActivePackage $autoRoot).Tag -eq 'v9.9.0') 'offline keeps current verified activation'
+    Invoke-AutomaticUpdate $autoRoot -Latest {$newPackage} -Download {param($p) return ,([byte[]](1,2,3))} -AdminCheck {$false}
+    Assert ((Get-ActivePackage $autoRoot).Tag -eq 'v9.9.0') 'hash failure keeps current verified activation'
+    Invoke-AutomaticUpdate $autoRoot -Latest {$newPackage} -Download {param($p) return ,$newBytes} -AdminCheck {$false}
+    Assert ((Get-ActivePackage $autoRoot).Tag -eq 'v9.9.1') 'next normal launch can select newer verified activation'
+    Invoke-AutomaticUpdate $autoRoot -Latest {throw 'admin must not fetch'} -Download {throw 'admin must not download'} -AdminCheck {$true}
+    Assert ((Get-ActivePackage $autoRoot).Tag -eq 'v9.9.1') 'elevated automatic update skipped'
+
 
 
 
@@ -217,6 +243,16 @@ try {
     $preview=Invoke-TempMaintenance -Root $fixture -Cutoff $cutoff
     Assert ($preview.Candidates -eq 2 -and $preview.CandidateBytes -eq 5 -and $preview.Deleted -eq 0) 'preview counts eligible files only'
     Assert (Test-Path -LiteralPath $old) 'preview did not delete'
+    $scan=Get-CacheFootprint @($fixture) -DirectOnly -OlderThan $cutoff -MaxMilliseconds 5000
+    Assert ($scan.Found -and $scan.Files -eq 2 -and $scan.Bytes -eq 5) 'read-only aged direct files counted'
+    $bounded=Get-CacheFootprint @($fixture) -MaxEntries 1 -MaxMilliseconds 5000
+    Assert ($bounded.Partial -and $bounded.Entries -le 1) 'bounded metadata scan'
+    $missing=Get-CacheFootprint @((Join-Path $fixture 'nonexistent')) -MaxMilliseconds 5000
+    Assert (-not $missing.Found) 'missing metadata root'
+    $junctionResult=Get-CacheFootprint @($junction) -MaxMilliseconds 5000
+    Assert (-not $junctionResult.Found -and $junctionResult.Partial) 'no reparse traversal'
+    Assert (Test-Path -LiteralPath $old) 'metadata scan never deleted'
+
     $lock=[IO.File]::Open($locked,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
     $result=Invoke-TempMaintenance -Root $fixture -Cutoff $cutoff -Delete
     Assert ($result.Deleted -eq 1 -and $result.DeletedBytes -eq 3 -and $result.Failed -eq 1) 'accurate successful deletion counts'
@@ -226,6 +262,8 @@ try {
     New-Item -ItemType Directory -Path $copy | Out-Null
     foreach ($name in @('ClearMemory.ps1','RAM_Temizle.bat','OtoTemizle_Kur.bat')) { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $copy }
     $launcher=Join-Path $copy 'RAM_Temizle.bat'
+    $output=& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $copy 'ClearMemory.ps1') -SkipUpdate -DryRun
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Legacy update handoff') 'bare legacy SkipUpdate cannot clean'
     $output=& $launcher --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Classic automatic analysis') 'default BAT dry-run entry point'
     $output=& $launcher --clean --dry-run
@@ -237,7 +275,7 @@ try {
     $output=& $launcher --unknown --dry-run
     Assert ($LASTEXITCODE -eq 2) 'unknown BAT mode rejected'
     $output=& $launcher --analyze
-    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'v1\.7\.1' -and ($output -join ' ').Contains('github.com/brsbrkctn')) 'real read-only analysis BAT entry point'
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'v1\.7\.2' -and ($output -join ' ').Contains('github.com/brsbrkctn')) 'real read-only analysis BAT entry point'
     $output=& $launcher --check-update --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Verified update') 'update check dry-run'
     $output=& $launcher --install-update --dry-run

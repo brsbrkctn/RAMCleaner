@@ -7,7 +7,7 @@ set "RAMCLEANER_DRY=0"
 if /i "%~1"=="--dry-run" set "RAMCLEANER_DRY=1"
 if "%RAMCLEANER_DRY%"=="1" goto :register
 echo.
-echo   RAMCleaner v1.7.1 - Otomatik zamanlayici
+echo   RAMCleaner v1.7.2 - Otomatik zamanlayici
 echo   Yalnizca sizin oturumunuzda Standby bellek bakimi yapilir.
 echo   DNS, pano ve gecici dosyalar degistirilmez.
 echo   Sonuc: Gorev Zamanlayici - Son Calistirma Sonucu.
