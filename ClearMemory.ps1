@@ -233,6 +233,7 @@ function Invoke-TempMaintenance {
 
 function Invoke-Step {
     param([string]$Title,[scriptblock]$Action)
+    $ErrorActionPreference = 'Stop'
     try {
         $detail = & $Action
         if (-not $Silent) { Write-Host "  [OK] $Title : $detail" -ForegroundColor Green }
@@ -332,7 +333,8 @@ foreach ($operation in $plan) {
             'DNS çözümleyici önbelleği sıfırlandı.'
         } }
         'Clipboard' { Invoke-Step 'Pano' {
-            Set-Clipboard -Value '' -ErrorAction Stop
+            Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+            [System.Windows.Forms.Clipboard]::Clear()
             'Pano boşaltıldı.'
         } }
     }
