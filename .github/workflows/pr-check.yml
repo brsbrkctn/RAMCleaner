@@ -1,0 +1,15 @@
+name: Safe Windows PowerShell checks
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  windows-powershell:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Safe regression checks
+        shell: powershell
+        run: .\tests\Test-RAMCleaner.ps1

@@ -1,37 +1,9 @@
 @echo off
-setlocal EnableDelayedExpansion
-
-title RAMCleaner - Otomatik Zamanlayici Kaldirma
-color 0C
-
-if /i "%~1"=="--elevated" goto :main
-if /i "%~2"=="--elevated" goto :main
-
-net session >nul 2>&1
-if %errorlevel% equ 0 goto :main
-
-echo.
-echo   [!] Yonetici yetkisi gerekli - UAC onay penceresi aciliyor...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -ArgumentList '--elevated' -Verb RunAs"
-exit /b
-
-:main
-cd /d "%~dp0"
-
-echo.
-echo   ==============================================================
-echo     RAMCleaner v1.5.1 - Otomatik Zamanlayici Kaldirma
-echo   ==============================================================
-echo.
-
-schtasks /delete /tn "RAMCleaner_AutoClean" /f >nul 2>&1
-
-if %errorlevel% equ 0 (
-    echo   [OK] Otomatik temizleme gorevi basariyla kaldirildi!
-) else (
-    echo   [i] Kayitli gorev bulunamadi veya zaten silinmis.
-)
-
-echo.
-echo   Pencere 3 saniye sonra kapanacak.
-ping -n 3 127.0.0.1 >nul
+setlocal DisableDelayedExpansion
+title RAMCleaner - Zamanlayici Kaldirma
+set "RAMCLEANER_LAUNCHER=%~f0"
+set "RAMCLEANER_ELEVATED=%~1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $p=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); if(-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){ if($env:RAMCLEANER_ELEVATED -eq '--elevated'){throw 'Administrator required'}; $child=Start-Process -FilePath $env:RAMCLEANER_LAUNCHER -ArgumentList '--elevated' -Verb RunAs -Wait -PassThru; exit $child.ExitCode }; Unregister-ScheduledTask -TaskPath '\' -TaskName 'RAMCleaner_AutoClean' -Confirm:$false -ErrorAction Stop; Write-Host '[OK] Gorev kaldirildi.'; exit 0 } catch { Write-Error $_; exit 1 }"
+set "RESULT=%errorlevel%"
+timeout /t 3 /nobreak >nul
+exit /b %RESULT%

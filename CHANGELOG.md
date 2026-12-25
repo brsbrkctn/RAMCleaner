@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - planned 1.6.0
+
+- Default and scheduled maintenance now attempt only standby-list cleaning. Working-set trimming, modified-list flushing, DNS and clipboard require explicit opt-in; silent mode does not permit those options.
+- Native token privilege and NTSTATUS failures are reported accurately; privileges restored and token handle closed.
+- Temp preview and age-filtered deletion are limited to direct user-temp files; deletion runs without elevation, skips reparse points and counts only successful removals.
+- Automatic update downloads and execution were removed. Interactive update checking is notification-only, TLS 1.2, with an offline fallback.
+- Launcher exit codes and scheduled task path quoting fixed; task scoped to the creating user.
+- Added dependency-free Windows PowerShell 5.1 PR tests, including dry-run BAT entry points and isolated fixtures. No release artifact is generated.
+
 ## [1.5.1] - 2026-10-23
 
 ### Added
