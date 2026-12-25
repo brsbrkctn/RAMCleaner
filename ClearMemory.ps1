@@ -1,11 +1,11 @@
 ﻿param(
-    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze, [switch]$Auto, [switch]$AutoElevated, [switch]$ActivePayload, [switch]$ParentOwnsCountdown, [switch]$SetupLauncher, [switch]$CheckUpdate, [switch]$InstallUpdate,
+    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze, [switch]$Auto, [switch]$AutoElevated, [switch]$ClassicElevated, [switch]$DeepClean, [switch]$ClassicConsent, [switch]$ActivePayload, [switch]$ParentOwnsCountdown, [switch]$ParentSupportsClassic, [switch]$SetupLauncher, [switch]$CheckUpdate, [switch]$InstallUpdate,
     [switch]$NoMemory, [switch]$EmptyWorkingSets, [switch]$FlushModified,
     [switch]$PreviewTemp, [switch]$CleanTemp,
     [ValidateRange(7,3650)][int]$TempAgeDays = 7,
     [switch]$FlushDns, [switch]$ClearClipboard, [switch]$FunctionsOnly
 )
-$Version = '1.7.2'
+$Version = '1.7.3'
 
 $sourceFont = @"
 using System;
@@ -224,7 +224,7 @@ function Get-TopPrivateBytes {
 }
 
 
-# Read-only Shell API: no empty-recycle-bin entry point is imported.
+# Shell query is read-only; emptying is available only through separately confirmed deep mode.
 $sourceRecycleQuery = @"
 using System;
 using System.Runtime.InteropServices;
@@ -233,6 +233,9 @@ public static class RecycleBinQuery {
     public struct Info { public int Size; public long Bytes; public long Items; }
     [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
     private static extern int SHQueryRecycleBin(string root, ref Info info);
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+    private static extern int SHEmptyRecycleBin(IntPtr owner,string root,uint flags);
+    public static void EmptyConfirmed() { int hr=SHEmptyRecycleBin(IntPtr.Zero,null,0); if(hr!=0) throw new COMException("Recycle bin operation failed",hr); }
     public static Info Read() {
         Info data=new Info();
         data.Size=Marshal.SizeOf(typeof(Info));
@@ -251,6 +254,24 @@ function Get-RecycleSummary {
     } catch { return $null }
 }
 
+
+function Invoke-ExplicitRecycleMaintenance {
+    param([scriptblock]$ReadAnswer={Read-Host '  Geri Dönüşüm Kutusu kalıcı olarak boşaltılsın mı? [E/H]'},
+        [scriptblock]$Query={Get-RecycleSummary},[scriptblock]$Empty={[RecycleBinQuery]::EmptyConfirmed()})
+    if((Test-Admin) -or -not(Test-ClassicInteractive)){Write-ClassicAction 'Geri Dönüşüm Kutusu Temizliği' 'Atlandı; normal etkileşimli oturum gerekli';return}
+    $before=& $Query
+    if($null -eq $before){Write-ClassicAction 'Geri Dönüşüm Kutusu Temizliği' 'Ölçülemedi';return}
+    if($before.Files -eq 0){Write-ClassicAction 'Geri Dönüşüm Kutusu Temizliği' 'Boş';return}
+    Write-Host "  Geri Dönüşüm Kutusu: $(Format-ByteSize $before.Bytes), $($before.Files) öğe. Geri alınamaz." -ForegroundColor Yellow
+    if((& $ReadAnswer) -notmatch '^(e|evet)$'){Write-ClassicAction 'Geri Dönüşüm Kutusu Temizliği' 'Korundu';return}
+    try {
+        & $Empty
+        $after=& $Query
+        if($null -ne $after){Write-ClassicAction 'Geri Dönüşüm Kutusu Temizliği' ("Ölçülen önce/sonra: $(Format-ByteSize $before.Bytes) → $(Format-ByteSize $after.Bytes)") ($after.Files -lt $before.Files)}
+        else{Write-ClassicAction 'Geri Dönüşüm Kutusu Temizliği' 'Sonuç ölçülemedi'}
+    }catch{Write-ClassicAction 'Geri Dönüşüm Kutusu Temizliği' 'İptal / başarısız'}
+}
+
 function Format-ByteSize {
     param([double]$Bytes)
     $inv=[Globalization.CultureInfo]::InvariantCulture
@@ -262,6 +283,230 @@ function Format-ByteSize {
 }
 
 # Lazy, bounded enumeration of metadata only; never read file contents.
+
+$sourceSafeFileDelete = @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class ClassicCacheDelete {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILEINFO {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Creation,Access,Write;
+        public uint VolumeSerial,SizeHigh,SizeLow,Links,IndexHigh,IndexLow;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DISPOSITION { [MarshalAs(UnmanagedType.Bool)] public bool DeleteFile; }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern SafeFileHandle CreateFile(string name,uint access,uint share,IntPtr security,uint mode,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FILEINFO info);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle,StringBuilder path,uint size,uint flags);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle,int kind,ref DISPOSITION info,uint size);
+    // Return 0=skipped, 1=deleted, -1=failed. Byte count only on successful close/delete.
+    public static int DeleteOld(string path,long cutoff,out long bytes) {
+        bytes=0;
+        string expected=Path.GetFullPath(path);
+        if(expected.StartsWith(@"\\") || expected.Substring(2).Contains(":")) return 0;
+        long size=0;
+        using(SafeFileHandle h=CreateFile(expected,0x10080u,0,IntPtr.Zero,3,0x00200000,IntPtr.Zero)) {
+            if(h.IsInvalid) return -1;
+            FILEINFO f;
+            if(!GetFileInformationByHandle(h,out f)) return -1;
+            // Read-only, system, directory, reparse point, offline or multiple hardlinks.
+            if((f.Attributes & 0x1415u)!=0 || f.Links!=1) return 0;
+            long written=((long)f.Write.dwHighDateTime<<32)|(uint)f.Write.dwLowDateTime;
+            if(written<=0 || written>cutoff) return 0;
+            StringBuilder outPath=new StringBuilder(32768);
+            uint len=GetFinalPathNameByHandle(h,outPath,(uint)outPath.Capacity,0);
+            if(len==0 || len>=outPath.Capacity) return -1;
+            string actual=outPath.ToString();
+            if(actual.StartsWith(@"\\?\")) actual=actual.Substring(4);
+            if(!String.Equals(actual,expected,StringComparison.OrdinalIgnoreCase)) return 0;
+            size=((long)f.SizeHigh<<32)|f.SizeLow;
+            if(size<0) return 0;
+            DISPOSITION d=new DISPOSITION();d.DeleteFile=true;
+            if(!SetFileInformationByHandle(h,4,ref d,(uint)Marshal.SizeOf(d))) return -1;
+        }
+        if(File.Exists(expected)) return -1;
+        bytes=size;return 1;
+    }
+}
+"@
+function Invoke-ClassicCacheMaintenance {
+    param([string[]]$Roots,[datetime]$Cutoff,[switch]$Delete,
+          [ValidateRange(1,20000)][int]$MaxEntries=5000,[ValidateRange(1,10000)][int]$MaxMilliseconds=1500,
+          [string[]]$Extensions=@(),[switch]$Recursive)
+    $result=@{Deleted=0;DeletedBytes=[long]0;Candidates=0;CandidateBytes=[long]0;Failed=0;Skipped=0;Partial=$false;Found=$false;Entries=0}
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    if($Delete -and -not ('ClassicCacheDelete' -as [type])) { Add-Type -TypeDefinition $sourceSafeFileDelete -ErrorAction Stop }
+    $stack=New-Object 'System.Collections.Generic.Stack[string]'
+    foreach($root in $Roots) {
+        try {
+            if([string]::IsNullOrWhiteSpace($root)){continue}
+            $item=Get-Item -LiteralPath $root -Force -ErrorAction Stop
+            Assert-NoReparsePath $item.FullName
+            $stack.Push($item.FullName);$result.Found=$true
+        } catch [System.Management.Automation.ItemNotFoundException] {} catch {$result.Partial=$true}
+    }
+    while($stack.Count -gt 0) {
+        if($clock.ElapsedMilliseconds -ge $MaxMilliseconds -or $result.Entries -ge $MaxEntries){$result.Partial=$true;break}
+        $dir=$stack.Pop();$e=$null
+        try {
+            Assert-NoReparsePath $dir
+            $e=[IO.Directory]::EnumerateFileSystemEntries($dir).GetEnumerator()
+            while($e.MoveNext()) {
+                if($clock.ElapsedMilliseconds -ge $MaxMilliseconds -or $result.Entries -ge $MaxEntries){$result.Partial=$true;break}
+                $result.Entries++
+                try {
+                    $f=Get-Item -LiteralPath $e.Current -Force -ErrorAction Stop
+                    if($f.Attributes -band [IO.FileAttributes]::ReparsePoint){$result.Skipped++;continue}
+                    if($f.PSIsContainer){if($Recursive){$stack.Push($f.FullName)};continue}
+                    if(($f.Attributes -band ([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::System -bor [IO.FileAttributes]::Offline)) -or
+                       $f.LastWriteTimeUtc -gt $Cutoff -or ($Extensions.Count -gt 0 -and $f.Extension -notin $Extensions)){$result.Skipped++;continue}
+                    $result.Candidates++;$result.CandidateBytes+=[long]$f.Length
+                    if($Delete){
+                        Assert-NoReparsePath $dir
+                        [long]$bytes=0
+                        $status=[ClassicCacheDelete]::DeleteOld($f.FullName,$Cutoff.ToFileTimeUtc(),[ref]$bytes)
+                        if($status -eq 1){$result.Deleted++;$result.DeletedBytes+=$bytes}
+                        elseif($status -eq 0){$result.Skipped++}else{$result.Failed++}
+                    }
+                } catch {$result.Failed++}
+            }
+        } catch {$result.Partial=$true}
+        finally {if($e -is [IDisposable]){$e.Dispose()}}
+        if($result.Entries -ge $MaxEntries -or $clock.ElapsedMilliseconds -ge $MaxMilliseconds){$result.Partial=$true;break}
+    }
+    return $result
+}
+function Format-ClassicCleanupResult {
+    param($Result)
+    if($null -eq $Result){return 'Ölçülemedi; atlandı'}
+    if(-not $Result.Found){if($Result.Partial){return 'Erişilemedi; atlandı'};return 'Bulunamadı'}
+    $text=if($Result.Deleted -gt 0){"+$((Format-ByteSize $Result.DeletedBytes)) silinen veri / $($Result.Deleted) dosya"}else{'Uygun dosya silinmedi'}
+    if($Result.Failed -gt 0){$text+="; $($Result.Failed) başarısız"}
+    if($Result.Partial){$text+='; kısmi tarama'}
+    return $text
+}
+function Write-ClassicAction {
+    param([string]$Label,[string]$Detail,[bool]$Success=$false)
+    $badge=if($Success){'[OK]'}else{'[i] '}
+    $color=if($Success){'Green'}else{'Cyan'}
+    Write-Host ('  '+$badge+' ') -ForegroundColor $color -NoNewline
+    Write-Host ($Label.PadRight(37)) -ForegroundColor White -NoNewline
+    Write-Host (' ('+$Detail+')') -ForegroundColor DarkGray
+}
+function Get-ClassicConsent {
+    param([string]$Root)
+    try {
+        $path=Join-Path $Root 'classic-consent.json'
+        if(-not(Test-Path -LiteralPath $path -PathType Leaf)){return 'Unknown'}
+        Assert-NoReparseFile $path
+        $c=[IO.File]::ReadAllText($path)|ConvertFrom-Json -ErrorAction Stop
+        if($c.Schema -eq 1 -and $c.Scope -ceq 'classic-1.7.3-v1' -and $c.Mode -in @('Enabled','Disabled')){return [string]$c.Mode}
+    } catch {}
+    return 'Unknown'
+}
+function Set-ClassicConsent {
+    param([string]$Root,[ValidateSet('Enabled','Disabled')][string]$Mode)
+    [IO.Directory]::CreateDirectory($Root)|Out-Null
+    Assert-NoReparsePath $Root
+    $path=Join-Path $Root 'classic-consent.json'
+    $tmp=Join-Path $Root ('.consent-'+[guid]::NewGuid().ToString('N'))
+    [IO.File]::WriteAllText($tmp,(@{Schema=1;Scope='classic-1.7.3-v1';Mode=$Mode}|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+    if(Test-Path -LiteralPath $path){Assert-NoReparseFile $path;[IO.File]::Replace($tmp,$path,(Join-Path $Root ('.consent-backup-'+[guid]::NewGuid().ToString('N'))))}
+    else {[IO.File]::Move($tmp,$path)}
+}
+function Test-ClassicInteractive {
+    try {return (-not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected)} catch {return $false}
+}
+function Request-ClassicConsent {
+    param([string]$Root,[switch]$Reset,[scriptblock]$ReadAnswer={Read-Host '  Klasik otomatik temizlik etkinleştirilsin mi? [E/H]'},[switch]$Interactive)
+    if(-not $Interactive){return $false}
+    $mode=Get-ClassicConsent $Root
+    if(-not $Reset -and $mode -ne 'Unknown'){return ($mode -eq 'Enabled')}
+    Write-Host '  Klasik bakım: DNS/pano, eski kullanıcı/Windows geçici dosyaları, shader/hata önbellekleri ve RAM.' -ForegroundColor Yellow
+    Write-Host '  Dosyalar ve pano içeriği geri alınamaz; eski hata dökümleri kaybolabilir.' -ForegroundColor Yellow
+    Write-Host '  Shader yeniden derlenebilir; çalışma kümeleri/Modified List disk erişimini artırabilir.' -ForegroundColor Yellow
+    Write-Host '  Geri Dönüşüm Kutusu (ayrı onay) ve Windows Update indirme alanı korunur.' -ForegroundColor Gray
+    Write-Host '  Bu seçim sonraki açılışlarda hatırlanır; --classic ile değiştirebilirsiniz.' -ForegroundColor Gray
+    $allow=((& $ReadAnswer) -match '^(e|evet)$')
+    Set-ClassicConsent $Root $(if($allow){'Enabled'}else{'Disabled'})
+    return $allow
+}
+function Invoke-ClassicUserMaintenance {
+    param([scriptblock]$Cleaner={param($roots,$days,$extensions) Invoke-ClassicCacheMaintenance $roots ([datetime]::UtcNow.AddDays(-$days)) -Delete -Extensions $extensions -Recursive},
+          [scriptblock]$Dns={ & "$env:SystemRoot\System32\ipconfig.exe" /flushdns | Out-Null; if($LASTEXITCODE -ne 0){throw 'DNS işlemi başarısız'} },
+          [scriptblock]$Clipboard={Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop;[System.Windows.Forms.Clipboard]::Clear()},
+          [string]$LocalRoot=([Environment]::GetFolderPath('LocalApplicationData')),[string]$TempRoot,[switch]$Deep)
+    if(Test-Admin){throw 'Kullanıcı dosyaları normal yetkiyle temizlenir.'}
+    $total=[long]0;$count=0
+    try {& $Dns;Write-ClassicAction 'DNS Ağ Önbelleği Temizliği' 'Sıfırlandı' $true} catch{Write-ClassicAction 'DNS Ağ Önbelleği Temizliği' 'Windows işlemi kabul etmedi'}
+    if(-not $TempRoot){try{$TempRoot=Get-UserTempRoot}catch{}}
+    $specs=@(
+        @{Label='Geçici Dosyalar Temizliği';Roots=@($TempRoot);Days=14;Ext=@('.tmp','.temp')},
+        @{Label='GPU & DirectX Shader Önbelleği';Roots=@((Join-Path $LocalRoot 'D3DSCache'),(Join-Path $LocalRoot 'NVIDIA\DXCache'),(Join-Path $LocalRoot 'NVIDIA\GLCache'),(Join-Path $LocalRoot 'AMD\DxCache'),(Join-Path $LocalRoot 'AMD\GLCache'),(Join-Path $LocalRoot 'AMD\DxcCache'));Days=30;Ext=@()},
+        @{Label='Çökme Dökümleri & WER Raporları';Roots=@((Join-Path $LocalRoot 'CrashDumps'),(Join-Path $LocalRoot 'Microsoft\Windows\WER\ReportArchive'));Days=30;Ext=@('.dmp','.mdmp','.wer')}
+    )
+    for($i=0;$i -lt $specs.Count;$i++){
+        if($i -eq 2){Write-ClassicAction 'Windows Update Kalıntı Temizliği' 'Windows yönetir; korundu'}
+        $spec=$specs[$i]
+        try {$r=& $Cleaner $spec.Roots $spec.Days $spec.Ext;$total+=$r.DeletedBytes;$count+=$r.Deleted;Write-ClassicAction $spec.Label (Format-ClassicCleanupResult $r) ($r.Deleted -gt 0)}
+        catch{Write-ClassicAction $spec.Label 'Atlandı / ölçülemedi'}
+    }
+    $rb=Get-RecycleSummary
+    if($null -ne $rb){Write-ClassicAction 'Geri Dönüşüm Kutusu' ("$(Format-ByteSize $rb.Bytes) bekliyor; korundu")}
+    else{Write-ClassicAction 'Geri Dönüşüm Kutusu' 'Ölçülemedi; korundu'}
+    if($Deep){Invoke-ExplicitRecycleMaintenance}
+    try{& $Clipboard;Write-ClassicAction 'Pano (Clipboard) Hafızası' 'Boşaltıldı' $true}catch{Write-ClassicAction 'Pano (Clipboard) Hafızası' 'Başarısız / atlandı'}
+    return @{Bytes=$total;Count=$count}
+}
+
+function Get-SystemTempRoot {
+    $win=[Environment]::GetFolderPath('Windows')
+    if([string]::IsNullOrWhiteSpace($win)){throw 'Windows yolu ölçülemedi.'}
+    $win=[IO.Path]::GetFullPath($win).TrimEnd('\')
+    if($win -ne ([IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\'))){throw 'Windows yolu doğrulanamadı.'}
+    Assert-NoReparsePath $win
+    $temp=Join-Path $win 'Temp'
+    Assert-NoReparsePath $temp
+    return $temp
+}
+function Invoke-ClassicSystemMaintenance {
+    param([scriptblock]$Root={Get-SystemTempRoot},
+          [scriptblock]$Cleaner={param($path) Invoke-ClassicCacheMaintenance @($path) ([datetime]::UtcNow.AddDays(-14)) -Delete -Recursive -Extensions @('.tmp','.temp')},
+          [scriptblock]$AdminCheck={Test-Admin})
+    if(-not (& $AdminCheck)){throw 'System Temp requires explicit administrator approval.'}
+    try{
+        $path=& $Root
+        $r=& $Cleaner $path
+        Write-ClassicAction 'Windows Geçici Dosyaları' (Format-ClassicCleanupResult $r) ($r.Deleted -gt 0)
+        return $r
+    }catch{Write-ClassicAction 'Windows Geçici Dosyaları' 'Doğrulanamadı / atlandı';return $null}
+}
+
+function Invoke-ClassicRam {
+    param([scriptblock]$Native={param($n) Invoke-NativeMemory $n},[scriptblock]$Measure={Get-RAMInfo})
+    $before=& $Measure
+    $ok=$true
+    foreach($n in 2,3,4){
+        try{$null=& $Native $n}catch{$ok=$false;Write-ClassicAction "RAM adımı $n" 'Windows reddetti'}
+    }
+    Write-ClassicAction 'RAM Standby List & Önbellek Purge' $(if($ok){'Windows işlemleri kabul etti'}else{'Bir veya daha fazla işlem başarısız'}) $ok
+    $after=& $Measure
+    if($before -and $after){
+        Write-RAMInfo 'Önce' $before;Write-RAMInfo 'Sonra' $after
+        Write-Host ("  [i] Kullanılabilir RAM değişimi: {0:+0;-0;0} MB" -f ($after.FreeMB-$before.FreeMB)) -ForegroundColor Cyan
+        if($null -ne $before.StandbyBytes -and $null -ne $after.StandbyBytes){Write-Host ("  [i] Bekleme belleği: {0} → {1}" -f (Format-ByteSize $before.StandbyBytes),(Format-ByteSize $after.StandbyBytes)) -ForegroundColor Cyan}
+    }
+    return $ok
+}
+
 function Get-CacheFootprint {
     param([string[]]$Roots,[ValidateRange(1,10000)][int]$MaxEntries=1200,
         [ValidateRange(1,5000)][int]$MaxMilliseconds=300,
@@ -350,8 +595,8 @@ function Get-ConsoleWidth {
     try { return [Math]::Max(40,$Host.UI.RawUI.WindowSize.Width) } catch { return 100 }
 }
 function Write-ClassicRow {
-    param([string]$Label,[string]$Text,[ConsoleColor]$Color='Gray',[int]$Width=(Get-ConsoleWidth))
-    $prefix='  '+$Label.PadRight(26)+' : '
+    param([string]$Label,[string]$Text,[ConsoleColor]$Color='Gray',[int]$Width=(Get-ConsoleWidth),[int]$LabelWidth=26)
+    $prefix='  '+$Label.PadRight($LabelWidth)+' : '
     $available=[Math]::Max(9,$Width-$prefix.Length-1)
     $rest=$Text
     do {
@@ -367,7 +612,7 @@ function Write-ClassicRow {
     } while($rest.Length -gt 0)
 }
 function Write-ClosingCountdown {
-    param([ValidateRange(1,10)][int]$Seconds=8,[scriptblock]$Delay={param($n) Start-Sleep -Seconds $n},[switch]$Force)
+    param([ValidateRange(1,10)][int]$Seconds=3,[scriptblock]$Delay={param($n) Start-Sleep -Seconds $n},[switch]$Force)
     if(-not $Force -and ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected)) { return }
     Write-Host ''
     for($n=$Seconds;$n -gt 0;$n--) {
@@ -403,7 +648,7 @@ function Write-ClassicHeader {
         Write-Host "  #   # #   # #   #      #### ##### ##### #   # #   # ##### #   #" -ForegroundColor Cyan
     }
     Write-Host ""
-    Write-Host "         B E L L E K   B A K I M I" -ForegroundColor Yellow
+    Write-Host "         S İ S T E M   P E R F O R M A N S   O P T İ M İ Z A S Y O N U" -ForegroundColor Yellow
     Write-Host "                                   v$Version" -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  [i] Barış Berke Çetin 2026  |  github.com/brsbrkctn" -ForegroundColor DarkGray
@@ -760,8 +1005,78 @@ function Invoke-AutomaticUpdate {
     }
 }
 
+
+function Get-BootstrapHashes {
+    param([string]$Dir)
+    $result=[ordered]@{}
+    Assert-NoReparsePath $Dir
+    foreach($name in @('ClearMemory.ps1','RAM_Temizle.bat','bootstrap.json')){
+        $path=Join-Path $Dir $name
+        Assert-NoReparseFile $path
+        $result[$name]=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    }
+    return $result
+}
+function Test-BootstrapHashes {
+    param([string]$Dir,$Expected)
+    try{
+        $actual=Get-BootstrapHashes $Dir
+        foreach($name in @('ClearMemory.ps1','RAM_Temizle.bat','bootstrap.json')){
+            $value=if($Expected -is [System.Collections.IDictionary]){$Expected[$name]}else{$Expected.$name}
+            if($value -cnotmatch '^[0-9A-F]{64}$' -or $actual[$name] -cne $value){return $false}
+        }
+        return $true
+    }catch{return $false}
+}
+function Write-BootstrapJournal {
+    param([string]$Root,[string]$Backup,[string]$Stage)
+    $journal=Join-Path $Root 'refresh.pending.json'
+    if(Test-Path -LiteralPath $journal){throw 'Pending bootstrap recovery must finish first.'}
+    $state=[ordered]@{Schema=1;Backup=(Split-Path -Leaf $Backup);Old=(Get-BootstrapHashes $Backup);New=(Get-BootstrapHashes $Stage)}
+    $temp=Join-Path $Root ('.refresh-journal-'+[guid]::NewGuid().ToString('N'))
+    [IO.File]::WriteAllText($temp,($state|ConvertTo-Json -Depth 4 -Compress),[Text.UTF8Encoding]::new($false))
+    [IO.File]::Move($temp,$journal)
+}
+function Repair-InterruptedBootstrap {
+    param([string]$Root)
+    $journal=Join-Path $Root 'refresh.pending.json'
+    if(-not(Test-Path -LiteralPath $journal)){return 'None'}
+    Assert-NoReparseFile $journal
+    $lockPath=Join-Path $Root '.bootstrap.lock'
+    if(Test-Path -LiteralPath $lockPath){Assert-NoReparseFile $lockPath}
+    $lock=[IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try{
+        if(-not(Test-Path -LiteralPath $journal)){return 'None'}
+        Assert-NoReparseFile $journal
+        if((Get-Item -LiteralPath $journal).Length -gt 16KB){throw 'Bootstrap recovery record invalid.'}
+        $record=[IO.File]::ReadAllText($journal)|ConvertFrom-Json -ErrorAction Stop
+        if($record.Schema -ne 1 -or [string]$record.Backup -cnotmatch '^\.launcher-backup-[0-9a-f]{32}$'){throw 'Bootstrap recovery path invalid.'}
+        $dir=Join-Path $Root 'launcher'
+        $backup=Join-Path $Root $record.Backup
+        if(-not(Test-BootstrapHashes $backup $record.Old)){throw 'Verified bootstrap recovery backup invalid.'}
+        if((Test-BootstrapHashes $dir $record.New) -or (Test-BootstrapHashes $dir $record.Old)){
+            [IO.File]::Delete($journal)
+            return 'Recovered'
+        }
+        Assert-NoReparsePath $dir
+        $stage=Join-Path $Root ('.launcher-recovery-'+[guid]::NewGuid().ToString('N'))
+        [IO.Directory]::CreateDirectory($stage)|Out-Null
+        Assert-NoReparsePath $stage
+        foreach($name in @('RAM_Temizle.bat','bootstrap.json','ClearMemory.ps1')){
+            $dest=Join-Path $dir $name;Assert-NoReparseFile $dest
+            $temp=Join-Path $stage $name
+            [IO.File]::Copy((Join-Path $backup $name),$temp,$false)
+            [IO.File]::Replace($temp,$dest,(Join-Path $stage ($name+'.mixed')))
+        }
+        if(-not(Test-BootstrapHashes $dir $record.Old)){throw 'Bootstrap recovery failed; no dispatch.'}
+        [IO.File]::Delete($journal)
+        return 'Recovered'
+    }finally{$lock.Dispose()}
+}
+
 function Install-StableLauncher {
-    param([string]$Root,[byte[]]$Bytes,$Package)
+    param([string]$Root,[byte[]]$Bytes,$Package,[switch]$Refresh,[scriptblock]$ReplaceFile={param($Source,$Destination,$Backup) [IO.File]::Replace($Source,$Destination,$Backup)})
+    if($Refresh){$null=Repair-InterruptedBootstrap $Root}
     $valid=Set-VerifiedActivation $Bytes $Package $Root
     $files=Read-VerifiedPackage $Bytes $Package
     $dir=Join-Path $Root 'launcher'
@@ -791,7 +1106,52 @@ function Install-StableLauncher {
     if ($bootstrap.Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or
         (Get-FileHash -LiteralPath (Join-Path $dir 'ClearMemory.ps1') -Algorithm SHA256).Hash -cne $bootstrap.ScriptHash -or
         (Get-FileHash -LiteralPath (Join-Path $dir 'RAM_Temizle.bat') -Algorithm SHA256).Hash -cne $bootstrap.LauncherHash) { throw 'Mevcut başlatıcı doğrulanamadı; üzerine yazılmadı.' }
+
+    if($Refresh -and ([version]$bootstrap.Tag.Substring(1)) -lt $Package.Version) {
+        $lockPath=Join-Path $Root '.bootstrap.lock'
+        if(Test-Path -LiteralPath $lockPath){Assert-NoReparseFile $lockPath}
+        $lock=[IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        try{
+            $lockedMeta=[IO.File]::ReadAllText($meta)|ConvertFrom-Json -ErrorAction Stop
+            if($lockedMeta.Tag -ne $bootstrap.Tag -or $lockedMeta.ScriptHash -ne $bootstrap.ScriptHash -or $lockedMeta.LauncherHash -ne $bootstrap.LauncherHash -or
+               (Get-FileHash -LiteralPath (Join-Path $dir 'ClearMemory.ps1') -Algorithm SHA256).Hash -cne $bootstrap.ScriptHash -or
+               (Get-FileHash -LiteralPath (Join-Path $dir 'RAM_Temizle.bat') -Algorithm SHA256).Hash -cne $bootstrap.LauncherHash){throw 'Başlatıcı yenileme sırasında değişti.'}
+            $backupDir=Join-Path $Root ('.launcher-backup-'+[guid]::NewGuid().ToString('N'))
+            $stage=Join-Path $Root ('.launcher-refresh-'+[guid]::NewGuid().ToString('N'))
+            [IO.Directory]::CreateDirectory($backupDir)|Out-Null;[IO.Directory]::CreateDirectory($stage)|Out-Null
+            Assert-NoReparsePath $backupDir;Assert-NoReparsePath $stage
+            $newMeta=[ordered]@{Tag=$Package.Tag;ScriptHash=(Get-ByteHash $files['ClearMemory.ps1']);LauncherHash=(Get-ByteHash $files['RAM_Temizle.bat'])}
+            foreach($name in @('ClearMemory.ps1','RAM_Temizle.bat','bootstrap.json')){
+                $oldPath=Join-Path $dir $name;Assert-NoReparseFile $oldPath
+                [IO.File]::Copy($oldPath,(Join-Path $backupDir $name),$false)
+                $dest=Join-Path $stage $name
+                if($name -eq 'bootstrap.json'){[IO.File]::WriteAllText($dest,($newMeta|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))}
+                else{[IO.File]::WriteAllBytes($dest,$files[$name]);if((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -cne (Get-ByteHash $files[$name])){throw 'Yeni başlatıcı hash hatası'}}
+            }
+            Write-BootstrapJournal $Root $backupDir $stage
+            $changed=@()
+            try{
+                foreach($name in @('ClearMemory.ps1','RAM_Temizle.bat','bootstrap.json')){
+                    $changed+=@($name)
+                    & $ReplaceFile (Join-Path $stage $name) (Join-Path $dir $name) (Join-Path $stage ($name+'.old'))
+                }
+                if((Get-FileHash -LiteralPath (Join-Path $dir 'ClearMemory.ps1') -Algorithm SHA256).Hash -cne $newMeta.ScriptHash -or (Get-FileHash -LiteralPath (Join-Path $dir 'RAM_Temizle.bat') -Algorithm SHA256).Hash -cne $newMeta.LauncherHash){throw 'Başlatıcı son doğrulaması başarısız.'}
+                [IO.File]::Delete((Join-Path $Root 'refresh.pending.json'))
+            }catch{
+                [array]::Reverse($changed)
+                foreach($name in $changed){
+                    $oldPath=Join-Path $backupDir $name
+                    $restore=Join-Path $stage ($name+'.restore')
+                    [IO.File]::Copy($oldPath,$restore,$false)
+                    [IO.File]::Replace($restore,(Join-Path $dir $name),(Join-Path $stage ($name+'.failed')))
+                }
+                if(Test-BootstrapHashes $dir (Get-BootstrapHashes $backupDir)){[IO.File]::Delete((Join-Path $Root 'refresh.pending.json'))}
+                throw
+            }
+        }finally{$lock.Dispose()}
+    }
     return (Join-Path $dir 'RAM_Temizle.bat')
+
 }
 
 function Invoke-UpdateNotice {
@@ -912,46 +1272,24 @@ function Test-AutoStandby {
 }
 
 
+
 function Write-AutoSummary {
-    param($Info,$Diagnostics=(Get-ClassicDiagnostics))
-    Write-Host ''
-    Write-Host '  [*] Sistem & RAM Durumu' -ForegroundColor White
+    param($Info,$Diagnostics=@{Hardware=@(Get-ReadOnlyHardware);Top=@(Get-TopPrivateBytes)})
+    Write-Host '  [*] Sistem & RAM Durumu:' -ForegroundColor White
     $hw=@($Diagnostics.Hardware)
-    $hardware=if($hw.Count -gt 0 -and $hw[0]){$hw -join ' + '}else{'Ölçülemedi'}
-    Write-ClassicRow 'Donanım' $hardware Cyan
+    Write-ClassicRow 'Donanım' $(if($hw.Count -gt 0 -and $hw[0]){$hw -join ' + '}else{'Ölçülemedi'}) Cyan -LabelWidth 9
     $top=@(Format-TopProcesses $Diagnostics.Top)
-    Write-ClassicRow 'En çok özel bellek' $top[0] Cyan
-    for($i=1;$i -lt $top.Count;$i++){Write-ClassicRow '' $top[$i] Cyan}
-    Write-Host '  Özel bellek, fiziksel RAM kullanımı değildir.' -ForegroundColor DarkGray
-    if($Info) {
+    Write-ClassicRow 'En çok' $top[0] DarkGray -LabelWidth 9
+    for($i=1;$i -lt $top.Count;$i++){Write-ClassicRow '' $top[$i] DarkGray -LabelWidth 9}
+    if($Info){
         $filled=[int][Math]::Round([Math]::Min(100,[Math]::Max(0,$Info.Percent))/100*20)
         $bar="[$('#' * $filled)$('-' * (20-$filled))] $($Info.Percent)%"
         $used=Format-ByteSize (($Info.TotalMB-$Info.FreeMB)*1MB)
         $total=Format-ByteSize ($Info.TotalMB*1MB)
-        Write-ClassicRow 'RAM kullanımı' "$bar ($used / $total)" Yellow
-        Write-ClassicRow 'Kullanılabilir RAM' (Format-ByteSize ($Info.FreeMB*1MB)) Cyan
-        if($Info.CommitKnown) { Write-ClassicRow 'Ayrılan bellek (commit)' "$($Info.CommitPercent)% (RAM + disk)" Gray }
-        else { Write-ClassicRow 'Ayrılan bellek (commit)' 'Ölçülemedi' Yellow }
-        $state=switch($Info.State){'Normal'{'Normal'}'Watch'{'Takip edilmeli'}'High'{'Yüksek baskı'}default{'Ölçüm eksik'}}
-        $color=if($Info.State -eq 'Normal'){'Green'}else{'Yellow'}
-        Write-ClassicRow 'Bellek durumu' $state $color
-    } else { Write-ClassicRow 'RAM kullanımı' 'Ölçülemedi' Yellow }
-
+        Write-ClassicRow 'Önce' "$bar ($used / $total)" Yellow -LabelWidth 9
+    } else {Write-ClassicRow 'Önce' 'Ölçülemedi' Yellow -LabelWidth 9}
     Write-Host ''
-    Write-Host '  [*] Depolama Durumu (silinmedi)' -ForegroundColor White
-    Write-ClassicRow 'Geçici dosyalar (7+ gün)' (Format-CacheFootprint $Diagnostics.Temp)
-    $update=Format-CacheFootprint $Diagnostics.Update
-    if($Diagnostics.PendingReboot) { $update+=' - yeniden başlatma bekliyor' }
-    Write-ClassicRow 'Windows Update önbelleği' $update
-    Write-ClassicRow 'GPU & DirectX önbelleği' (Format-CacheFootprint $Diagnostics.GPU)
-    Write-ClassicRow 'Çökme ve hata raporları' (Format-CacheFootprint $Diagnostics.WER)
-    $bin=$Diagnostics.Recycle
-    $binText=if($null -eq $bin){'Ölçülemedi'}else{"$(Format-ByteSize $bin.Bytes) / $($bin.Files) öğe"}
-    Write-ClassicRow 'Geri Dönüşüm Kutusu' "$binText (korundu)"
-    Write-Host '  Ölçülen dosyaların tamamı silinebilir değildir.' -ForegroundColor DarkGray
-    Write-Host ''
-    Write-Host ('  '+('─' * [Math]::Min(93,((Get-ConsoleWidth)-3)))) -ForegroundColor DarkGray
-    Write-Host '  [*] Sonuç' -ForegroundColor White
+    Write-Host '  [*] Optimizasyon İşlemleri:' -ForegroundColor White
 }
 
 function Invoke-AutoStandby {
@@ -967,9 +1305,62 @@ function Invoke-AutoStandby {
     return $ok
 }
 
+
+function Test-TrustedClassicBootstrap {
+    param([string]$ScriptPath,[string]$Root)
+    try{
+        if(Test-Path -LiteralPath (Join-Path $Root 'refresh.pending.json')){return $false}
+        $dir=Join-Path $Root 'launcher'
+        $scriptFile=Join-Path $dir 'ClearMemory.ps1'
+        $bat=Join-Path $dir 'RAM_Temizle.bat'
+        $meta=Join-Path $dir 'bootstrap.json'
+        if([IO.Path]::GetFullPath($ScriptPath) -ne [IO.Path]::GetFullPath($scriptFile)){return $false}
+        foreach($file in @($scriptFile,$bat,$meta)){Assert-NoReparseFile $file}
+        $m=[IO.File]::ReadAllText($meta)|ConvertFrom-Json -ErrorAction Stop
+        if([string]$m.Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or ([version]$m.Tag.Substring(1)) -lt [version]'1.7.3'){return $false}
+        return ((Get-FileHash -LiteralPath $scriptFile -Algorithm SHA256).Hash -ceq $m.ScriptHash -and
+                (Get-FileHash -LiteralPath $bat -Algorithm SHA256).Hash -ceq $m.LauncherHash)
+    }catch{return $false}
+}
+
+function Write-ClassicFinish {
+    param($Before,$After,$Disk,[bool]$NoChange=$false)
+    Write-Host ''
+    Write-Host '  [*] Sonuç:' -ForegroundColor White
+    if($After){
+        $f=[int][Math]::Round([Math]::Min(100,[Math]::Max(0,$After.Percent))/100*20)
+        $bar="[$('#' * $f)$('-' * (20-$f))] $($After.Percent)%"
+        Write-ClassicRow 'Sonra' "$bar ($(Format-ByteSize (($After.TotalMB-$After.FreeMB)*1MB)) / $(Format-ByteSize ($After.TotalMB*1MB)))" Green -LabelWidth 9
+    }
+    Write-Host ''
+    Write-Host ('  '+('═' * [Math]::Min(93,((Get-ConsoleWidth)-3)))) -ForegroundColor DarkGray
+    if($Before -and $After){Write-Host ("  [i] Kullanılabilir RAM değişimi: {0:+0;-0;0} MB (anlık ölçüm)" -f ($After.FreeMB-$Before.FreeMB)) -ForegroundColor Green}
+    if($Disk -and $Disk.Count -gt 0){Write-Host "  [+] $(Format-ByteSize $Disk.Bytes) silinen kullanıcı dosyası verisi | $($Disk.Count) dosya" -ForegroundColor Green}
+    elseif($NoChange){Write-Host '  [i] Temizlik yapılmadı.' -ForegroundColor Gray}
+    else{Write-Host '  [i] Uygun dosya silinmedi.' -ForegroundColor Gray}
+    Write-Host ('  '+('═' * [Math]::Min(93,((Get-ConsoleWidth)-3)))) -ForegroundColor DarkGray
+}
+
+
 if ($FunctionsOnly) { return }
+
+# Trusted stable-path entry guard applies to every real operation, including explicit clean.
+# A damaged or interrupted refresh may never proceed to maintenance or dispatch.
+if(-not $DryRun -and -not $SetupLauncher -and -not $ActivePayload){
+    try{
+        $root=Get-ManagedRoot
+        if([IO.Path]::GetFullPath($PSCommandPath) -eq [IO.Path]::GetFullPath((Join-Path $root 'launcher/ClearMemory.ps1'))){
+            if(Test-Path -LiteralPath (Join-Path $root 'refresh.pending.json')){
+                if(Test-Admin){Write-Error 'Normal launch required to recover bootstrap.';exit 1}
+                if((Repair-InterruptedBootstrap $root) -eq 'Recovered'){Write-Host '  [i] Başlatıcı kurtarıldı; yeniden açın. Bakım yapılmadı.' -ForegroundColor Yellow;exit 0}
+            }
+            if(-not(Test-TrustedClassicBootstrap $PSCommandPath $root)){Write-Host '  [!] Başlatıcı doğrulanamadı; bakım yapılmadı.' -ForegroundColor Yellow;exit 1}
+        }
+    }catch{Write-Host '  [!] Başlatıcı doğrulaması başarısız; bakım yapılmadı.' -ForegroundColor Yellow;exit 1}
+}
+
 if ($SetupLauncher) {
-    if ($Auto -or $AutoElevated -or $ActivePayload -or $ParentOwnsCountdown -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) { exit 2 }
+    if ($ClassicElevated -or $ClassicConsent -or $DeepClean -or $Auto -or $AutoElevated -or $ActivePayload -or $ParentOwnsCountdown -or $ParentSupportsClassic -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) { exit 2 }
     if ($DryRun) { Write-Output 'DRY RUN: Verify stable launcher (no changes)'; exit 0 }
     try {
         if (Test-Admin) { throw 'Başlatıcıyı normal yetkiyle kurun.' }
@@ -998,7 +1389,11 @@ if ($SetupLauncher) {
         $package=Get-LatestRelease ([version]'0.0.0')
         if (-not $package -or $package.Version -lt [version]'1.7.1') { throw 'Uyumlu kararlı başlatıcı bulunamadı.' }
         $raw=Invoke-UpdateFetch $package.Url $package.Size -Asset
-        $path=Install-StableLauncher $managedRoot $raw $package
+        $path=Install-StableLauncher $managedRoot $raw $package -Refresh
+        if((Test-Path -LiteralPath $link) -and $oldTarget -eq $path -and $oldWork -eq (Split-Path -Parent $path) -and (([IO.File]::ReadAllBytes($link)[0x15] -band 0x20) -eq 0)){
+            Write-Host '  [OK] Kalıcı başlatıcı yenilendi; masaüstü kısayolu değişmedi.' -ForegroundColor Green
+            exit 0
+        }
         $shortcut=$shell.CreateShortcut($temp)
         $shortcut.TargetPath=$path
         $shortcut.WorkingDirectory=Split-Path -Parent $path
@@ -1017,8 +1412,8 @@ if ($SetupLauncher) {
         exit 0
     } catch { Write-Error $_; exit 1 }
 }
-if (($ActivePayload -and (-not $Auto -or $AutoElevated)) -or ($ParentOwnsCountdown -and -not ($ActivePayload -and $Auto))) { exit 2 }
-if ($SkipUpdate -and -not ($Auto -or $AutoElevated -or $ActivePayload -or $SetupLauncher -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard)) {
+if (($ActivePayload -and (-not $Auto -or $AutoElevated -or $ClassicElevated)) -or (($ParentOwnsCountdown -or $ParentSupportsClassic) -and -not ($ActivePayload -and $Auto))) { exit 2 }
+if ($SkipUpdate -and -not ($ClassicElevated -or $ClassicConsent -or $DeepClean -or $Auto -or $AutoElevated -or $ActivePayload -or $SetupLauncher -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard)) {
     if($DryRun) { Write-Output 'DRY RUN: Legacy update handoff (read-only; no update or maintenance)'; exit 0 }
     [Console]::OutputEncoding=[Text.Encoding]::UTF8
     Write-ClassicHeader
@@ -1030,35 +1425,49 @@ if ($SkipUpdate -and -not ($Auto -or $AutoElevated -or $ActivePayload -or $Setup
     exit 0
 }
 
+
 function Request-StandbyMaintenance {
     param([string]$TrustedScript)
-    # Only the retained, user-launched entry point can offer this explicit action.
-    # The downloaded active payload cannot call the elevated path.
     try {
-        if (Test-Admin) { Write-Host '  [i] Bakım için --clean seçeneğini açıkça başlatın.' -ForegroundColor Gray; return 0 }
-        if (-not (Test-AutoStandby (Get-RAMInfo))) { return 0 }
-        if ([Console]::IsInputRedirected) { return 0 }
-        Write-Host '  [i] Bekleme belleği bakımı denenebilir; Windows izni gerekir.' -ForegroundColor Cyan
-        $answer=Read-Host '  Bakım yapılsın mı? [E/H]'
-        if ($answer -notmatch '^(e|evet)$') { return 0 }
+        if($ActivePayload){return 1}
+        if(-not(Test-ClassicInteractive)){return 0}
+        if((Get-ClassicConsent (Get-ManagedRoot)) -ne 'Enabled'){return 0}
+        if(-not(Test-TrustedClassicBootstrap $TrustedScript (Get-ManagedRoot))){Write-ClassicAction 'RAM Standby List & Önbellek Purge' 'Bir kez CreateDesktopShortcut.bat ile güvenilir başlatıcıyı yenileyin';return 0}
+        if(Test-Admin){Write-ClassicAction 'RAM Standby List & Önbellek Purge' 'Normal açılışta Windows izniyle çalıştırın; atlandı';return 0}
+        $info=Get-RAMInfo
+        if(-not $info){Write-ClassicAction 'RAM Standby List & Önbellek Purge' 'Ölçüm eksik; atlandı';return 0}
+        Write-Host '  [i] Klasik RAM bakımı için Windows yönetici izni gerekiyor.' -ForegroundColor Cyan
         Assert-NoReparseFile $TrustedScript
-        $argsLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $TrustedScript + '" -AutoElevated'
+        $argsLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $TrustedScript + '" -ClassicElevated'
         $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsLine -Verb RunAs -WindowStyle Normal -Wait -PassThru -ErrorAction Stop
         return $child.ExitCode
     } catch {
-        Write-Host '  [!] Windows izni verilmedi veya bakım başlatılamadı.' -ForegroundColor Yellow
+        Write-ClassicAction 'RAM Standby List & Önbellek Purge' 'Windows izni verilmedi veya bakım başlatılamadı'
         return 1
     }
 }
 
+if ($ClassicElevated) {
+    if($ActivePayload -or $Auto -or $AutoElevated -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $CleanTemp -or $PreviewTemp -or $FlushDns -or $ClearClipboard -or $EmptyWorkingSets -or $FlushModified -or $DeepClean -or $ClassicConsent){exit 2}
+    if($DryRun){Write-Output 'DRY RUN: Canonical Windows Temp + classic RAM 2,3,4 (no changes)';exit 0}
+    if(-not(Test-Admin) -or (Get-ClassicConsent (Get-ManagedRoot)) -ne 'Enabled' -or -not(Test-TrustedClassicBootstrap $PSCommandPath (Get-ManagedRoot))){Write-Error 'Verified retained bootstrap, administrator and explicit classic consent required.';exit 1}
+    [Console]::OutputEncoding=[Text.Encoding]::UTF8
+    Write-ClassicHeader
+    Write-Host '  [*] Optimizasyon İşlemleri:' -ForegroundColor White
+    $systemDisk=Invoke-ClassicSystemMaintenance
+    $ok=Invoke-ClassicRam
+    Write-ClosingCountdown
+    if($ok){exit 0}else{exit 1}
+}
 if ($Auto -or $AutoElevated) {
     if (($Auto -and $AutoElevated) -or $CheckUpdate -or $InstallUpdate -or $Analyze -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) {
         Write-Error 'Automatic mode cannot be combined with other modes.'
         exit 2
     }
-    if ($DryRun) { Write-Output 'DRY RUN: Classic automatic analysis; conditional standby only (no UAC, network or changes)'; exit 0 }
+    if ($DryRun) { Write-Output 'DRY RUN: Classic automatic analysis; consented cleanup with trusted RAM maintenance (no UAC, network or changes)'; exit 0 }
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
     if ($AutoElevated) {
+        # Compatibility with old retained launchers: keep original standby-only contract.
         if (-not (Test-Admin) -or $ActivePayload) { Write-Error 'Administrator required.'; exit 1 }
         Write-ClassicHeader
         $ok = Invoke-AutoStandby
@@ -1068,8 +1477,10 @@ if ($Auto -or $AutoElevated) {
         try {
             $active=Get-ActivePackage (Get-ManagedRoot)
             if ($active -and ([version]$active.Tag.Substring(1)) -gt [version]$Version) {
-                $childArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$active.Script,'-Auto','-ActivePayload','-ParentOwnsCountdown')
+                $childArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$active.Script,'-Auto','-ActivePayload','-ParentOwnsCountdown','-ParentSupportsClassic')
                 if ($SkipUpdate) { $childArgs+='-SkipUpdate' }
+                if ($DeepClean) { $childArgs+='-DeepClean' }
+                if ($ClassicConsent) { $childArgs+='-ClassicConsent' }
                 & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @childArgs
                 $code=$LASTEXITCODE
                 if ($code -eq 0) { $code=Request-StandbyMaintenance $PSCommandPath }
@@ -1083,31 +1494,37 @@ if ($Auto -or $AutoElevated) {
         Write-Host '  [*] Sürüm Denetimi : Kontrol ediliyor...' -ForegroundColor Cyan
         try { Invoke-AutomaticUpdate (Get-ManagedRoot) } catch { Write-Host '  [i] Güncelleme dizini doğrulanamadı.' -ForegroundColor Yellow }
     }
-    $info = Get-RAMInfo
+    $info=Get-RAMInfo
     Write-AutoSummary $info
-    if (-not (Test-AutoStandby $info)) {
-        Write-Host '  [OK] Analiz tamamlandı; hiçbir dosya veya bellek silinmedi.' -ForegroundColor Green
-        if($Info -and $Info.State -eq 'Normal') { Write-Host '  [i] Ek bellek bakımı gerekli görünmüyor.' -ForegroundColor Gray }
-        if ($null -ne $info -and $info.State -eq 'High') { Write-Host '  Kullanmadığınız programları kapatıp tekrar ölçün.' -ForegroundColor Gray }
-        if ($ActivePayload) {
-            if (-not $ParentOwnsCountdown -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected) {
-                for($n=5;$n -gt 0;$n--) {
-                    Write-Host ([string][char]13+"  Raporu okumak için $n saniye... ") -NoNewline -ForegroundColor DarkGray
-                    Start-Sleep -Seconds 1
-                }
-                Write-Host ''
+    $interactive=Test-ClassicInteractive
+    $enabled=$false;$disk=$null;$code=0
+    if($interactive -and -not(Test-Admin)){
+        try {$enabled=Request-ClassicConsent (Get-ManagedRoot) -Reset:$ClassicConsent -Interactive}
+        catch{Write-Host '  [!] Klasik bakım seçimi kaydedilemedi; temizlik yapılmadı.' -ForegroundColor Yellow}
+    }
+    if(-not $enabled){Write-ClassicAction 'Klasik Otomatik Temizlik' 'Onay yok veya normal etkileşimli oturum değil; atlandı'}
+    if($enabled -and -not(Test-Admin)){
+        $disk=Invoke-ClassicUserMaintenance -Deep:$DeepClean
+    } elseif($enabled) {
+        Write-ClassicAction 'Geçici Dosyalar Temizliği' 'Yönetici modunda kullanıcı dosyaları korundu'
+    }
+    if($ActivePayload){
+        if($enabled){
+            Write-ClassicAction 'RAM Standby List & Önbellek Purge' 'Bakımı güvenilir ana başlatıcı yapar'
+            if(-not $ParentSupportsClassic){
+                Write-Host '  [i] Tam klasik RAM bakımı için 1.7.3 CreateDesktopShortcut.bat bir kez çalıştırılmalı.' -ForegroundColor Yellow
             }
-        } else { Write-ClosingCountdown }
+        }
+        Write-ClassicFinish $info (Get-RAMInfo) $disk -NoChange:(-not $enabled)
         exit 0
     }
-    if ($ActivePayload) {
-        Write-Host '  [i] Uygun bakım seçeneği varsa ana başlatıcı soracaktır.' -ForegroundColor Cyan
-        exit 0
-    }
-    $code=Request-StandbyMaintenance $PSCommandPath
+    if($enabled){$code=Request-StandbyMaintenance $PSCommandPath}
+    Write-ClassicFinish $info (Get-RAMInfo) $disk -NoChange:(-not $enabled)
     Write-ClosingCountdown
     exit $code
 }
+
+if ($ClassicConsent -or $DeepClean) { Write-Error "Classic options require Auto mode.";exit 2 }
 if ($CheckUpdate -or $InstallUpdate) {
     if (($CheckUpdate -and $InstallUpdate) -or $Analyze -or $Silent -or $SkipUpdate -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) {
         Write-Error 'Update cannot be combined with analysis or maintenance options.'

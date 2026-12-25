@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.3] - 2026-12-25
+
+- Restored pre-dot classic startup, processing list, RAM before/after, actual consented user-cache cleaning, DNS and clipboard, and three-second close.
+- Restored explicitly accepted classic memory commands (working sets, modified list, standby) in the retained trusted bootstrap with Windows permission; checked actual status and measured before/after.
+- Preserved safe verified update flow. Older analysis-only installations require an initial classic-maintenance consent. A one-time verified launcher refresh preserves the desktop shortcut and backs up the previous bootstrap.
+- Added exclusive-handle file deletion safeguards for age, sharing, paths, links and attributes. Administrator-consented, canonical Windows Temp cleanup uses the same age and handle safeguards; Windows Update staging and shared diagnostic archives are preserved; recycle bin is separate explicit Shell-confirmed deep mode.
+
 ## [1.7.2] - 2026-12-25
 
 - Restored useful classic startup diagnostics: RAM hardware, grouped private memory, usage bar, commit pressure, bounded user temp/cache footprint, Windows Update download cache and recycle bin count/size.

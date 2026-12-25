@@ -67,6 +67,23 @@ Assert (($lines -join ' ') -match 'Browser' -and ($lines -join ' ') -match 'App'
 $script:countdownTicks=0
 Write-ClosingCountdown -Seconds 3 -Force -Delay {param($n) $script:countdownTicks+=$n}
 Assert ($script:countdownTicks -eq 3) 'countdown real durations via mock'
+
+$script:ramCommands=@()
+$ok=Invoke-ClassicRam -Native {param($n) $script:ramCommands+=@($n); 'mock accepted'} -Measure {Get-MemoryAssessment 16GB 8GB 10GB 32GB}
+Assert ($ok -and ($script:ramCommands -join ',') -eq '2,3,4') 'classic RAM exact legacy sequence mock'
+$script:ramCommands=@()
+$ok=Invoke-ClassicRam -Native {param($n) $script:ramCommands+=@($n); if($n -eq 3){throw 'mock denied'}; 'mock accepted'} -Measure {Get-MemoryAssessment 16GB 8GB 10GB 32GB}
+Assert (-not $ok -and ($script:ramCommands -join ',') -eq '2,3,4') 'classic partial failure still honestly reported'
+$classicRows=& {
+    function Test-Admin {return $false}
+    function Get-RecycleSummary {return @{Bytes=128;Files=1}}
+    Invoke-ClassicUserMaintenance -LocalRoot 'C:\FixtureUser' -TempRoot 'C:\FixtureUser\Temp' -Dns {} -Clipboard {} -Cleaner {param($roots,$age,$ext) @{Deleted=2;DeletedBytes=100;Failed=0;Partial=$false;Found=$true}}
+} 6>&1
+$classicDisk=@($classicRows|Where-Object {$_ -is [hashtable]})[0]
+$classicText=(@($classicRows|Where-Object {$_ -is [Management.Automation.InformationRecord]}|ForEach-Object {$_.MessageData.Message}) -join ' ')
+Assert ($classicDisk.Count -eq 6 -and $classicDisk.Bytes -eq 300) 'mock classic user cleanup returns exact summed successful bytes'
+Assert ($classicText -match 'DNS.*Geçici Dosyalar.*GPU & DirectX.*Windows Update.*WER Raporları.*Geri Dönüşüm Kutusu.*Pano') 'classic original action order'
+
 Assert ((@(Get-CleaningPlan) -join ',') -eq 'Standby') 'default standby only'
 Assert ((@(Get-CleaningPlan -Silent) -join ',') -eq 'Standby') 'silent standby only'
 Assert ((@(Get-CleaningPlan -EmptyWorkingSets -FlushModified) -join ',') -eq 'WorkingSets,Modified,Standby') 'advanced memory opt-in'
@@ -178,14 +195,85 @@ try {
     Assert ((Get-ChildItem -LiteralPath $target -File).Count -eq 8) 'atomic install complete'
     Assert ([IO.File]::ReadAllText($marker) -eq 'preserve') 'old installation preserved'
     Assert-Throws { Install-VerifiedPackage $packageBytes $package $managed } 'existing version never overwritten'
+
+    $consentRoot=Join-Path $fixture 'consent'
+    Assert ((Get-ClassicConsent $consentRoot) -eq 'Unknown') 'new install no implied consent'
+    Assert (-not (Request-ClassicConsent $consentRoot -ReadAnswer {throw 'noninteractive must not prompt'})) 'noninteractive classic never consents'
+    Assert (Request-ClassicConsent $consentRoot -Interactive -ReadAnswer {'E'}) 'explicit user opt-in'
+    Assert ((Get-ClassicConsent $consentRoot) -eq 'Enabled') 'enabled preference persisted'
+    Assert (Request-ClassicConsent $consentRoot -Interactive -ReadAnswer {throw 'must not prompt again'}) 'no repeated preference prompt'
+    Assert (-not (Request-ClassicConsent $consentRoot -Interactive -Reset -ReadAnswer {'H'})) 'explicit disable'
+    Assert ((Get-ClassicConsent $consentRoot) -eq 'Disabled') 'disabled preference persisted'
+    Assert (-not (Request-ClassicConsent $consentRoot -Interactive -ReadAnswer {throw 'must not prompt again'})) 'decline respected'
+
+    $cacheRoot=Join-Path $fixture 'classic cache'
+    [IO.Directory]::CreateDirectory($cacheRoot)|Out-Null
+    $cacheOld=Join-Path $cacheRoot 'old.tmp';$cacheOld2=Join-Path $cacheRoot 'another.tmp';$cacheFresh=Join-Path $cacheRoot 'fresh.tmp';$cacheLocked=Join-Path $cacheRoot 'locked.tmp';$cacheReadOnly=Join-Path $cacheRoot 'readonly.tmp';$cacheLink=Join-Path $cacheRoot 'hardlink.tmp';$cacheOther=Join-Path $cacheRoot 'valuable.txt';$cacheExternalDir=Join-Path $fixture 'keep-outside';[IO.Directory]::CreateDirectory($cacheExternalDir)|Out-Null;$cacheExternal=Join-Path $cacheExternalDir 'keep-outside.tmp'
+    foreach($f in @($cacheOld,$cacheOld2,$cacheFresh,$cacheLocked,$cacheReadOnly,$cacheOther,$cacheExternal)){[IO.File]::WriteAllBytes($f,[byte[]](1,2,3,4))}
+    $cacheCutoff=[datetime]::UtcNow.AddDays(-14)
+    foreach($f in @($cacheOld,$cacheOld2,$cacheLocked,$cacheReadOnly,$cacheOther,$cacheExternal)){[IO.File]::SetLastWriteTimeUtc($f,$cacheCutoff.AddDays(-1))}
+    [IO.File]::SetAttributes($cacheReadOnly,[IO.FileAttributes]::ReadOnly)
+    New-Item -ItemType HardLink -Path $cacheLink -Target $cacheExternal|Out-Null
+    $cacheJunction=Join-Path $cacheRoot 'junction';$cacheNested=Join-Path $fixture 'cache-external';[IO.Directory]::CreateDirectory($cacheNested)|Out-Null
+    $outside=Join-Path $cacheNested 'outside.tmp';[IO.File]::WriteAllBytes($outside,[byte[]](1,2));[IO.File]::SetLastWriteTimeUtc($outside,$cacheCutoff.AddDays(-1))
+    New-Item -ItemType Junction -Path $cacheJunction -Target $cacheNested|Out-Null
+    $systemFixture=Join-Path $fixture 'system-temp-fixture'
+    [IO.Directory]::CreateDirectory($systemFixture)|Out-Null
+    $sysOld=Join-Path $systemFixture 'old.tmp';$sysOther=Join-Path $systemFixture 'not-temp.txt'
+    [IO.File]::WriteAllBytes($sysOld,[byte[]](1,2,3));[IO.File]::WriteAllBytes($sysOther,[byte[]](1,2));[IO.File]::SetLastWriteTimeUtc($sysOld,$cacheCutoff.AddDays(-1));[IO.File]::SetLastWriteTimeUtc($sysOther,$cacheCutoff.AddDays(-1))
+    Assert-Throws {Invoke-ClassicSystemMaintenance -Root {$systemFixture} -AdminCheck {$false}} 'system cleanup refuses nonadmin'
+    $sys=Invoke-ClassicSystemMaintenance -Root {$systemFixture} -AdminCheck {$true}
+    Assert ($sys.Deleted -eq 1 -and $sys.DeletedBytes -eq 3 -and -not(Test-Path -LiteralPath $sysOld) -and (Test-Path -LiteralPath $sysOther)) 'system temp actual isolated fixture cleanup'
+    $cacheLock=[IO.File]::Open($cacheLocked,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+    try{
+        $r=Invoke-ClassicCacheMaintenance @($cacheRoot) $cacheCutoff -Delete -Extensions @('.tmp') -Recursive -MaxMilliseconds 5000
+        Assert ($r.Deleted -eq 2 -and $r.DeletedBytes -eq 8) 'actual classic cache deletion only eligible isolated file'
+        Assert (-not(Test-Path -LiteralPath $cacheOld) -and -not(Test-Path -LiteralPath $cacheOld2)) 'eligible old temporary file actually removed'
+        foreach($f in @($cacheFresh,$cacheLocked,$cacheReadOnly,$cacheLink,$cacheOther,$cacheExternal,$outside)){Assert (Test-Path -LiteralPath $f) "classic safety preserved fixture $f"}
+    }finally{
+        $cacheLock.Dispose()
+        [IO.File]::SetAttributes($cacheReadOnly,[IO.FileAttributes]::Normal)
+        [IO.Directory]::Delete($cacheJunction,$false)
+    }
+
     $activationRoot=Join-Path $fixture 'activation'
     $null=Set-VerifiedActivation $packageBytes $package $activationRoot
     Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.0') 'verified activation selected'
     $launcher=Install-StableLauncher $activationRoot $packageBytes $package
     Assert (Test-Path -LiteralPath $launcher -PathType Leaf) 'stable launcher fixture created'
+    $oldBootstrapHash=(Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $launcher) 'ClearMemory.ps1') -Algorithm SHA256).Hash
+
     $newBytes=New-TestPackageBytes -ScriptVersion '9.9.1'
     $newPackage=$package.Clone();$newPackage.Tag='v9.9.1';$newPackage.Version=[version]'9.9.1';$newPackage.Size=$newBytes.Length;$newPackage.Hash=Get-ByteHash $newBytes
     $null=Set-VerifiedActivation $newBytes $newPackage $activationRoot
+    $script:replaceAttempts=0
+    Assert-Throws {Install-StableLauncher $activationRoot $newBytes $newPackage -Refresh -ReplaceFile {param($src,$dst,$backup) $script:replaceAttempts++;if($script:replaceAttempts -eq 2){throw 'mock refresh failure'};[IO.File]::Replace($src,$dst,$backup)}} 'failed stable refresh rolls back'
+    Assert ((Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $launcher) 'ClearMemory.ps1') -Algorithm SHA256).Hash -eq $oldBootstrapHash) 'previous bootstrap restored after failure'
+    $updatedLauncher=Install-StableLauncher $activationRoot $newBytes $newPackage -Refresh
+    Assert ($updatedLauncher -eq $launcher) 'stable refresh does not change shortcut target path'
+    Assert ((Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $launcher) 'ClearMemory.ps1') -Algorithm SHA256).Hash -ne $oldBootstrapHash) 'stable bootstrap refreshed with verified source'
+    Assert (Test-TrustedClassicBootstrap (Join-Path (Split-Path -Parent $launcher) 'ClearMemory.ps1') $activationRoot) 'verified classic bootstrap trusted'
+    Assert (-not(Test-TrustedClassicBootstrap (Join-Path $activationRoot 'versions/v9.9.1/ClearMemory.ps1') $activationRoot)) 'downloaded active payload cannot elevate as bootstrap'
+    $bootstrapDir=Split-Path -Parent $launcher
+    $journalBackup=Join-Path $activationRoot ('.launcher-backup-'+[guid]::NewGuid().ToString('N'))
+    $journalStage=Join-Path $activationRoot ('.launcher-stage-'+[guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($journalBackup)|Out-Null
+    [IO.Directory]::CreateDirectory($journalStage)|Out-Null
+    foreach($name in @('ClearMemory.ps1','RAM_Temizle.bat','bootstrap.json')){
+        [IO.File]::Copy((Join-Path $bootstrapDir $name),(Join-Path $journalBackup $name))
+        [IO.File]::Copy((Join-Path $bootstrapDir $name),(Join-Path $journalStage $name))
+    }
+    [IO.File]::AppendAllText((Join-Path $journalStage 'ClearMemory.ps1'),'test mixed version')
+    [IO.File]::AppendAllText((Join-Path $journalStage 'RAM_Temizle.bat'),'test mixed launcher')
+    Write-BootstrapJournal $activationRoot $journalBackup $journalStage
+    [IO.File]::Replace((Join-Path $journalStage 'ClearMemory.ps1'),(Join-Path $bootstrapDir 'ClearMemory.ps1'),(Join-Path $journalStage 'old-script'))
+    Assert (-not(Test-TrustedClassicBootstrap (Join-Path $bootstrapDir 'ClearMemory.ps1') $activationRoot)) 'mixed bootstrap cannot be trusted'
+    Assert ((Repair-InterruptedBootstrap $activationRoot) -eq 'Recovered') 'interrupted mixed bootstrap recovered'
+    Assert (Test-TrustedClassicBootstrap (Join-Path $bootstrapDir 'ClearMemory.ps1') $activationRoot) 'verified old bootstrap restored'
+    Assert (-not(Test-Path -LiteralPath (Join-Path $activationRoot 'refresh.pending.json'))) 'recovery journal cleared only after old verified'
+
+
+
     Assert ((Get-ActivePackage $activationRoot).Tag -eq 'v9.9.1') 'next activation selected'
     Assert (Test-Path -LiteralPath (Join-Path $activationRoot 'active.previous.json')) 'previous activation preserved'
     $null=Set-VerifiedActivation $newBytes $newPackage $activationRoot
@@ -275,7 +363,7 @@ try {
     $output=& $launcher --unknown --dry-run
     Assert ($LASTEXITCODE -eq 2) 'unknown BAT mode rejected'
     $output=& $launcher --analyze
-    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'v1\.7\.2' -and ($output -join ' ').Contains('github.com/brsbrkctn')) 'real read-only analysis BAT entry point'
+    Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'v1\.7\.3' -and ($output -join ' ').Contains('github.com/brsbrkctn')) 'real read-only analysis BAT entry point'
     $output=& $launcher --check-update --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Verified update') 'update check dry-run'
     $output=& $launcher --install-update --dry-run
@@ -295,6 +383,7 @@ try {
 } finally {
     if ($null -ne $lock) { $lock.Dispose() }
     if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction,$false) }
+    if ($cacheJunction -and (Test-Path -LiteralPath $cacheJunction)) { [IO.Directory]::Delete($cacheJunction,$false) }
     Remove-Item -LiteralPath $fixture -Recurse -Force
 }
 Write-Host 'PASS: all safe regression checks.'
