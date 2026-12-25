@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] - 2026-12-25
+
+- Restored the classic RAM CLEANER banner, developer credit, GitHub link, console font and QuickEdit protection.
+- Replaced the technical startup menu with automatic stable-release checking, concise memory status and an optional, explicit standby-only maintenance prompt when genuinely indicated. Normal, incomplete or commit-only pressure skips maintenance; elevated maintenance rechecks telemetry after UAC.
+- Added atomic activation of verified side-by-side packages for the next normal launch, per-file digest validation, previous verified activation fallback and an optional one-time stable desktop launcher migration. Old version directories and prior shortcuts are preserved; downloaded code never runs on the same launch or with automatic elevation.
+- Kept detailed diagnostics and explicit advanced maintenance available; added isolated regression tests.
+
 ## [1.7.0] - 2026-12-25
 
 - Added an explicit non-elevated managed update flow with official stable release metadata, SHA-256 and manifest/version checks, bounded network requests/retries, independent failure reporting and side-by-side staged install. Existing installations and shortcuts remain unchanged; downloaded code is never automatically executed.
