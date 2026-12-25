@@ -27,6 +27,7 @@ Assert-Throws { Get-CleaningPlan -CleanTemp } 'temp + memory blocked'
 Assert-Throws { Get-CleaningPlan -NoMemory -PreviewTemp -CleanTemp } 'conflicting temp selection'
 Assert (Invoke-Step 'mock success' { 'success' }) 'success returned'
 Assert (-not (Invoke-Step 'mock failure' { throw 'denied' })) 'failure returned'
+Assert (-not (Invoke-Step 'nonterminating error' { Write-Error 'denied' })) 'nonterminating failure returned'
 Assert-Throws { Confirm-NativeStatus ([uint32]3221225506) } 'nonzero NTSTATUS fails'
 Assert ((Confirm-NativeStatus 0) -ne $null) 'zero NTSTATUS succeeds'
 Add-Type -TypeDefinition $sourceCleaner -ErrorAction Stop
@@ -36,6 +37,7 @@ Add-Type -TypeDefinition $sourceFont -ErrorAction Stop
 $fixture=Join-Path ([IO.Path]::GetTempPath()) ('RAMCleaner test '+[guid]::NewGuid())
 New-Item -ItemType Directory -Path $fixture | Out-Null
 $lock=$null
+$junction=Join-Path $fixture 'junction'
 try {
     $old=Join-Path $fixture 'old [literal].tmp'
     $fresh=Join-Path $fixture 'fresh.tmp'
@@ -47,6 +49,8 @@ try {
     [IO.File]::WriteAllBytes($fresh,[byte[]](4))
     [IO.File]::WriteAllBytes($locked,[byte[]](5,6))
     [IO.File]::WriteAllBytes($nestedFile,[byte[]](7))
+    New-Item -ItemType Junction -Path $junction -Target $nested | Out-Null
+    Assert-Throws { Invoke-TempMaintenance -Root $junction -Cutoff ([datetime]::UtcNow) } 'junction root rejected'
     $cutoff=[datetime]::UtcNow.AddDays(-7)
     foreach($path in @($old,$locked,$nestedFile)) { [IO.File]::SetLastWriteTimeUtc($path,$cutoff.AddDays(-1)) }
     $preview=Invoke-TempMaintenance -Root $fixture -Cutoff $cutoff
@@ -65,12 +69,16 @@ try {
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Standby') 'BAT dry-run entry point'
     $output=& $launcher --silent --dry-run
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ') -match 'DRY RUN: Standby') 'silent BAT dry-run'
+    $q=[char]34
+    $invalid=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File '+$q+(Join-Path $copy 'ClearMemory.ps1')+$q+' -DryRun -Silent -ClearClipboard') -Wait -PassThru -NoNewWindow
+    Assert ($invalid.ExitCode -eq 2) 'invalid mode exits without clearing clipboard'
     $installer=Join-Path $copy 'OtoTemizle_Kur.bat'
     $output=& $installer --dry-run
     $expected='-File "'+(Join-Path $copy 'ClearMemory.ps1')+'" -Silent -SkipUpdate'
     Assert ($LASTEXITCODE -eq 0 -and ($output -join ' ').Contains($expected)) 'scheduled task action quotes spaces'
 } finally {
     if ($null -ne $lock) { $lock.Dispose() }
+    if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction,$false) }
     Remove-Item -LiteralPath $fixture -Recurse -Force
 }
 Write-Host 'PASS: all safe regression checks.'
