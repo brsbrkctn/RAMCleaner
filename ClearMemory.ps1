@@ -1,11 +1,11 @@
 ﻿param(
-    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze, [switch]$CheckUpdate, [switch]$InstallUpdate,
+    [switch]$Silent, [switch]$SkipUpdate, [switch]$DryRun, [switch]$Analyze, [switch]$Auto, [switch]$AutoElevated, [switch]$ActivePayload, [switch]$SetupLauncher, [switch]$CheckUpdate, [switch]$InstallUpdate,
     [switch]$NoMemory, [switch]$EmptyWorkingSets, [switch]$FlushModified,
     [switch]$PreviewTemp, [switch]$CleanTemp,
     [ValidateRange(7,3650)][int]$TempAgeDays = 7,
     [switch]$FlushDns, [switch]$ClearClipboard, [switch]$FunctionsOnly
 )
-$Version = '1.7.0'
+$Version = '1.7.1'
 
 $sourceFont = @"
 using System;
@@ -178,7 +178,15 @@ function Get-RAMInfo {
         if ($null -eq $os.TotalVisibleMemorySize -or $null -eq $memory.AvailableBytes) { return $null }
         $committed = if ($null -ne $memory.CommittedBytes) { [double]$memory.CommittedBytes } else { -1 }
         $limit = if ($null -ne $memory.CommitLimit) { [double]$memory.CommitLimit } else { -1 }
-        return Get-MemoryAssessment -TotalBytes ([double]$os.TotalVisibleMemorySize * 1024) -AvailableBytes ([double]$memory.AvailableBytes) -CommittedBytes $committed -CommitLimit $limit
+        $info = Get-MemoryAssessment -TotalBytes ([double]$os.TotalVisibleMemorySize * 1024) -AvailableBytes ([double]$memory.AvailableBytes) -CommittedBytes $committed -CommitLimit $limit
+        if ($null -ne $info) {
+            $parts = @($memory.StandbyCacheCoreBytes, $memory.StandbyCacheNormalPriorityBytes, $memory.StandbyCacheReserveBytes)
+            $info.StandbyBytes = $null
+            if (@($parts | Where-Object { $null -ne $_ -and $_ -ge 0 }).Count -eq 3) {
+                $info.StandbyBytes = [double]$parts[0]+[double]$parts[1]+[double]$parts[2]
+            }
+        }
+        return $info
     } catch { return $null }
 }
 
@@ -214,6 +222,33 @@ function Get-TopPrivateBytes {
         return @($totals.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 3)
     } catch { return @() }
 }
+
+function Write-ClassicHeader {
+    try {
+        $Host.UI.RawUI.BackgroundColor = 'Black'
+        $Host.UI.RawUI.ForegroundColor = 'White'
+        $Host.UI.RawUI.WindowTitle = "RAMCleaner v$Version"
+        if (-not ("ConsoleFontManager" -as [type])) { Add-Type -TypeDefinition $sourceFont -ErrorAction Stop }
+        [ConsoleFontManager]::SetBalancedFont()
+        [ConsoleFontManager]::DisableQuickEdit()
+        Clear-Host
+    } catch {}
+    Write-Host ""
+    Write-Host "  ██████╗   █████╗  ███╗   ███╗     ██████╗ ██╗     ███████╗  █████╗  ███╗   ██╗ ███████╗ ██████╗ " -ForegroundColor Cyan
+    Write-Host "  ██╔══██╗ ██╔══██╗ ████╗ ████║    ██╔════╝ ██║     ██╔════╝ ██╔══██╗ ████╗  ██║ ██╔════╝ ██╔══██╗" -ForegroundColor Cyan
+    Write-Host "  ██████╔╝ ███████║ ██╔████╔██║    ██║      ██║     █████╗   ███████║ ██╔██╗ ██║ █████╗   ██████╔╝" -ForegroundColor Cyan
+    Write-Host "  ██╔══██╗ ██╔══██╗ ██║╚██╔╝██║    ██║      ██║     ██╔══╝   ██╔══██╗ ██║╚██╗██║ ██╔══╝   ██╔══██╗" -ForegroundColor Cyan
+    Write-Host "  ██║  ██║ ██║  ██║ ██║ ╚═╝ ██║    ╚██████╗ ███████╗███████╗ ██║  ██║ ██║ ╚████║ ███████╗ ██║  ██║" -ForegroundColor Cyan
+    Write-Host "  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═╝     ╚═╝     ╚═════╝ ╚══════╝╚══════╝ ╚═╝  ╚═╝ ╚═╝  ╚═══╝ ╚══════╝ ╚═╝  ╚═╝" -ForegroundColor Cyan
+    Write-Host ""
+    Write-Host "         B E L L E K   B A K I M I" -ForegroundColor Yellow
+    Write-Host "                                   v$Version" -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "  [i] Barış Berke Çetin 2026  |  github.com/brsbrkctn" -ForegroundColor DarkGray
+    Write-Host "  ─────────────────────────────────────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+    Write-Host ""
+}
+
 
 function Write-MemoryAnalysis {
     param($Info)
@@ -363,9 +398,10 @@ function Get-ReleasePackage {
 }
 
 function Get-LatestRelease {
+    param([version]$Current = [version]$Version)
     $raw = Invoke-UpdateFetch 'https://api.github.com/repos/brsbrkctn/RAMCleaner/releases/latest' 512KB
     $release = [Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json -ErrorAction Stop
-    return Get-ReleasePackage $release ([version]$Version)
+    return Get-ReleasePackage $release $Current
 }
 
 function Get-ByteHash {
@@ -440,11 +476,164 @@ function Install-VerifiedPackage {
     }
 }
 
+
+function Assert-NoReparseFile {
+    param([string]$Path)
+    $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or $item.PSProvider.Name -ne 'FileSystem' -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Not a regular filesystem file.' }
+    Assert-NoReparsePath $item.Directory.FullName
+}
+
+function Get-ManagedRoot {
+    $base = [Environment]::GetFolderPath('LocalApplicationData')
+    Assert-NoReparsePath $base
+    return Join-Path $base 'RAMCleaner'
+}
+
+function Get-PackageNames {
+    return @('ClearMemory.ps1','RAM_Temizle.bat','CreateDesktopShortcut.bat','OtoTemizle_Kur.bat','OtoTemizle_Kaldir.bat','README.md','CHANGELOG.md','LICENSE')
+}
+
+function Test-Activation {
+    param($Activation,[string]$Root)
+    try {
+        if ($null -eq $Activation -or [string]$Activation.Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or [string]$Activation.PackageHash -cnotmatch '^[0-9A-F]{64}$') { return $null }
+        $dir=Join-Path (Join-Path $Root 'versions') $Activation.Tag
+        Assert-NoReparsePath $dir
+        $names=@(Get-PackageNames)
+        if (@($Activation.Files.PSObject.Properties).Count -ne $names.Count) { return $null }
+        foreach($name in $names) {
+            $hash=[string]$Activation.Files.$name
+            $path=Join-Path $dir $name
+            if ($hash -cnotmatch '^[0-9A-F]{64}$' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+            Assert-NoReparseFile $path
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $hash) { return $null }
+        }
+        return @{Tag=[string]$Activation.Tag; Script=(Join-Path $dir 'ClearMemory.ps1')}
+    } catch { return $null }
+}
+
+function Get-ActivePackage {
+    param([string]$Root)
+    foreach($name in @('active.json','active.previous.json')) {
+        $path=Join-Path $Root $name
+        try {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            Assert-NoReparseFile $path
+            if ((Get-Item -LiteralPath $path).Length -gt 16KB) { continue }
+            $record=[IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+            $valid=Test-Activation $record $Root
+            if ($valid) { return $valid }
+        } catch {}
+    }
+    return $null
+}
+
+function Set-VerifiedActivation {
+    param([byte[]]$Bytes,$Package,[string]$Root)
+    $files=Read-VerifiedPackage $Bytes $Package
+    [IO.Directory]::CreateDirectory($Root)|Out-Null
+    Assert-NoReparsePath $Root
+    $lockPath=Join-Path $Root '.activation.lock'
+    if (Test-Path -LiteralPath $lockPath) { Assert-NoReparseFile $lockPath }
+    $lock=[IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        $versions=Join-Path $Root 'versions'
+        $target=Join-Path $versions $Package.Tag
+        if (-not (Test-Path -LiteralPath $target)) {
+            $target=Install-VerifiedPackage $Bytes $Package $versions
+        }
+        $hashes=[ordered]@{}
+        foreach($name in Get-PackageNames) { $hashes[$name]=Get-ByteHash $files[$name] }
+        $json=([ordered]@{Tag=$Package.Tag;PackageHash=$Package.Hash;Files=$hashes}|ConvertTo-Json -Depth 4 -Compress)
+        $record=$json|ConvertFrom-Json
+        $valid=Test-Activation $record $Root
+        if (-not $valid) { throw 'Mevcut sürüm klasörü doğrulama ile eşleşmiyor; değiştirilmedi.' }
+        $current=Get-ActivePackage $Root
+        if ($current -and ([version]$current.Tag.Substring(1)) -gt $Package.Version) { throw 'Daha eski sürüme otomatik geçiş engellendi.' }
+        $active=Join-Path $Root 'active.json'
+        $previous=Join-Path $Root 'active.previous.json'
+        if (Test-Path -LiteralPath $active -PathType Leaf) {
+            Assert-NoReparseFile $active
+            $existing=$null;$existingValid=$null
+            try {
+                $existing=[IO.File]::ReadAllText($active)|ConvertFrom-Json -ErrorAction Stop
+                $existingValid=Test-Activation $existing $Root
+            } catch {}
+            if ($existingValid -and $existingValid.Tag -eq $Package.Tag) {
+                if ($existing.PackageHash -cne $Package.Hash) { throw 'Aynı sürümün paket kimliği değişmiş; etkin kayıt korunuyor.' }
+                return $valid
+            }
+        }
+        $temp=Join-Path $Root ('.activation-'+[guid]::NewGuid().ToString('N'))
+        [IO.File]::WriteAllText($temp,$json,[Text.UTF8Encoding]::new($false))
+        Assert-NoReparseFile $temp
+        if (Test-Path -LiteralPath $active) {
+            Assert-NoReparseFile $active
+            if (Test-Path -LiteralPath $previous) { Assert-NoReparseFile $previous }
+            # Do not replace the last valid fallback with a corrupt current pointer.
+            $old=$null
+            try { $old=Test-Activation ([IO.File]::ReadAllText($active)|ConvertFrom-Json -ErrorAction Stop) $Root } catch {}
+            $backup=if($old){$previous}else{Join-Path $Root ('.corrupt-activation-'+[guid]::NewGuid().ToString('N'))}
+            [IO.File]::Replace($temp,$active,$backup)
+        } else { [IO.File]::Move($temp,$active) }
+        return $valid
+    } finally { $lock.Dispose() }
+}
+
+function Invoke-AutomaticUpdate {
+    param([string]$Root,[scriptblock]$Latest={Get-LatestRelease},[scriptblock]$Download={param($Package) Invoke-UpdateFetch $Package.Url $Package.Size -Asset})
+    if (Test-Admin) { Write-Host '  [i] Güncelleme normal yetkili açılışta yapılır.' -ForegroundColor DarkGray; return }
+    try {
+        $package=& $Latest
+        if (-not $package) { Write-Host '  [OK] En güncel kararlı sürüm.' -ForegroundColor Green; return }
+        $raw=& $Download $package
+        $valid=Set-VerifiedActivation $raw $package $Root
+        Write-Host "  [OK] $($valid.Tag) doğrulandı; sonraki açılışta kullanılacak." -ForegroundColor Green
+    } catch {
+        Write-Host "  [i] Sürüm denetimi: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+function Install-StableLauncher {
+    param([string]$Root,[byte[]]$Bytes,$Package)
+    $valid=Set-VerifiedActivation $Bytes $Package $Root
+    $files=Read-VerifiedPackage $Bytes $Package
+    $dir=Join-Path $Root 'launcher'
+    if (-not (Test-Path -LiteralPath $dir)) {
+        $stage=Join-Path $Root ('.launcher-'+[guid]::NewGuid().ToString('N'))
+        [IO.Directory]::CreateDirectory($stage)|Out-Null
+        Assert-NoReparsePath $stage
+        foreach($name in @('ClearMemory.ps1','RAM_Temizle.bat')) {
+            $path=Join-Path $stage $name
+            [IO.File]::WriteAllBytes($path,$files[$name])
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne (Get-ByteHash $files[$name])) { throw 'Başlatıcı doğrulanamadı.' }
+        }
+        $bootstrap=[ordered]@{Tag=$Package.Tag;ScriptHash=(Get-ByteHash $files['ClearMemory.ps1']);LauncherHash=(Get-ByteHash $files['RAM_Temizle.bat'])}
+        [IO.File]::WriteAllText((Join-Path $stage 'bootstrap.json'),($bootstrap|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+        [IO.Directory]::Move($stage,$dir)
+    }
+    Assert-NoReparsePath $dir
+    # Existing bootstrap is retained; never overwrite user local launcher or shortcut.
+    foreach($name in @('ClearMemory.ps1','RAM_Temizle.bat')) {
+        $path=Join-Path $dir $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Başlatıcı eksik; dosyalar korunuyor.' }
+        Assert-NoReparseFile $path
+    }
+    $meta=Join-Path $dir 'bootstrap.json'
+    Assert-NoReparseFile $meta
+    $bootstrap=[IO.File]::ReadAllText($meta)|ConvertFrom-Json -ErrorAction Stop
+    if ($bootstrap.Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or
+        (Get-FileHash -LiteralPath (Join-Path $dir 'ClearMemory.ps1') -Algorithm SHA256).Hash -cne $bootstrap.ScriptHash -or
+        (Get-FileHash -LiteralPath (Join-Path $dir 'RAM_Temizle.bat') -Algorithm SHA256).Hash -cne $bootstrap.LauncherHash) { throw 'Mevcut başlatıcı doğrulanamadı; üzerine yazılmadı.' }
+    return (Join-Path $dir 'RAM_Temizle.bat')
+}
+
 function Invoke-UpdateNotice {
     try {
         $package = Get-LatestRelease
         if ($package) {
-            Write-Host "  [i] Yeni sürüm: $($package.Tag). Güncelleme için menüde 3'ü seçin." -ForegroundColor Yellow
+            Write-Host "  [i] Yeni sürüm: $($package.Tag). Yeni sürümü doğrulayarak indirmek için --install-update kullanın." -ForegroundColor Yellow
         } else { Write-Host '  [OK] Daha yeni kararlı sürüm yok.' -ForegroundColor Green }
         return $true
     } catch {
@@ -464,10 +653,11 @@ function Invoke-ManagedUpdate {
     $managed = Join-Path $base 'RAMCleaner'
     [IO.Directory]::CreateDirectory($managed) | Out-Null
     Assert-NoReparsePath $managed
-    $target = Install-VerifiedPackage $raw $package (Join-Path $managed 'versions')
+    $valid = Set-VerifiedActivation $raw $package $managed
+    $target = Split-Path -Parent $valid.Script
     Write-Host "  [OK] Yeni sürüm hazır: $target" -ForegroundColor Green
-    Write-Host '  Bu klasördeki RAM_Temizle.bat dosyasını kendiniz açabilirsiniz.'
-    Write-Host '  Eski sürüm ve kısayollar korunmuştur; otomatik çalıştırma yapılmadı.'
+    Write-Host '  Yeni başlatıcı sonraki normal açılışta doğrulanmış sürümü kullanır.'
+    Write-Host '  Eski sürüm korunmuştur; indirilen kod otomatik olarak başlatılmadı.'
 }
 
 function Assert-NoReparsePath {
@@ -548,7 +738,162 @@ function Test-Admin {
     } finally { $identity.Dispose() }
 }
 
+function Test-AutoStandby {
+    param($Info)
+    return ($null -ne $Info -and $Info.PhysicalHigh -eq $true -and
+            $Info.CommitKnown -eq $true -and $Info.CommitPercent -lt 90 -and
+            $null -ne $Info.StandbyBytes -and $Info.StandbyBytes -ge 128MB -and
+            $Info.StandbyBytes -le ($Info.FreeMB + 1) * 1MB)
+}
+
+function Write-AutoSummary {
+    param($Info)
+    Write-Host ''
+    Write-Host '  [*] Bellek Durumu' -ForegroundColor White
+    Write-RAMInfo 'RAM' $Info
+    if ($null -eq $Info) { Write-Host '  [!] Ölçüm alınamadı.' -ForegroundColor Yellow; return }
+    if ($Info.CommitKnown) { Write-Host "  Ayrılan bellek : $($Info.CommitPercent)% (commit)" -ForegroundColor Gray }
+    else { Write-Host '  Ayrılan bellek : Ölçüm alınamadı.' -ForegroundColor Yellow }
+    switch ($Info.State) {
+        'Normal' { Write-Host '  [OK] Bellek durumu normal.' -ForegroundColor Green }
+        'Watch' { Write-Host '  [i] Bellek kullanımı takip edilmeli.' -ForegroundColor Yellow }
+        'High' { Write-Host '  [!] Bellek baskısı yüksek.' -ForegroundColor Yellow }
+        default { Write-Host '  [i] Bellek ölçümü eksik.' -ForegroundColor Yellow }
+    }
+    Write-Host ''
+}
+
+function Invoke-AutoStandby {
+    param([scriptblock]$Measure = { Get-RAMInfo }, [scriptblock]$Maintain = { Invoke-NativeMemory 4 })
+    $before = & $Measure
+    if (-not (Test-AutoStandby $before)) {
+        Write-Host '  [i] Bakım gerekmiyor; değişiklik yapılmadı.' -ForegroundColor DarkGray
+        return $true
+    }
+    $ok = Invoke-Step 'Bekleme belleği bakımı' { & $Maintain }
+    Write-RAMInfo 'Sonra' (& $Measure)
+    Write-Host '  Anlık ölçüm; hız veya FPS garantisi değildir.' -ForegroundColor DarkGray
+    return $ok
+}
+
 if ($FunctionsOnly) { return }
+if ($SetupLauncher) {
+    if ($Auto -or $AutoElevated -or $ActivePayload -or $Analyze -or $CheckUpdate -or $InstallUpdate -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) { exit 2 }
+    if ($DryRun) { Write-Output 'DRY RUN: Verify stable launcher (no changes)'; exit 0 }
+    try {
+        if (Test-Admin) { throw 'Başlatıcıyı normal yetkiyle kurun.' }
+        $managedRoot=Get-ManagedRoot
+        $desktop=[Environment]::GetFolderPath('Desktop')
+        Assert-NoReparsePath $desktop
+        $link=Join-Path $desktop 'RAM Temizle.lnk'
+        $temp=Join-Path $desktop ('RAMCleaner-'+[guid]::NewGuid().ToString('N')+'.lnk')
+        $shell=New-Object -ComObject WScript.Shell
+        if (Test-Path -LiteralPath $link) {
+            Assert-NoReparseFile $link
+            $oldLink=$shell.CreateShortcut($link)
+            $oldTarget=[IO.Path]::GetFullPath($oldLink.TargetPath)
+            $oldWork=[IO.Path]::GetFullPath($oldLink.WorkingDirectory)
+            $oldDir=Split-Path -Parent $oldTarget
+            $stable=[IO.Path]::GetFullPath((Join-Path $managedRoot 'launcher/RAM_Temizle.bat'))
+            $versions=Join-Path $managedRoot 'versions'
+            $allowed=($oldTarget -eq $stable -or (
+                (Split-Path -Leaf $oldTarget) -ieq 'RAM_Temizle.bat' -and
+                ((Split-Path -Parent $oldDir) -eq $versions -and (Split-Path -Leaf $oldDir) -match '^v[0-9]+\.[0-9]+\.[0-9]+$' -or
+                 $oldDir -eq $PSScriptRoot)))
+            if (-not $allowed -or $oldWork -ne $oldDir -or -not [string]::IsNullOrWhiteSpace($oldLink.Arguments)) {
+                throw 'Mevcut kısayol tanınmadı; değiştirilmedi.'
+            }
+        }
+        $package=Get-LatestRelease ([version]'0.0.0')
+        if (-not $package -or $package.Version -lt [version]'1.7.1') { throw 'Uyumlu kararlı başlatıcı bulunamadı.' }
+        $raw=Invoke-UpdateFetch $package.Url $package.Size -Asset
+        $path=Install-StableLauncher $managedRoot $raw $package
+        $shortcut=$shell.CreateShortcut($temp)
+        $shortcut.TargetPath=$path
+        $shortcut.WorkingDirectory=Split-Path -Parent $path
+        $shortcut.Description='RAMCleaner Bellek Bakimi'
+        $shortcut.IconLocation='imageres.dll,109'
+        $shortcut.Save()
+        $bytes=[IO.File]::ReadAllBytes($temp)
+        $bytes[0x15]=$bytes[0x15] -band 0xDF
+        [IO.File]::WriteAllBytes($temp,$bytes)
+        if (Test-Path -LiteralPath $link) {
+            Assert-NoReparseFile $link
+            $backup=Join-Path $desktop ('RAM Temizle.onceki-'+[guid]::NewGuid().ToString('N')+'.lnk')
+            [IO.File]::Replace($temp,$link,$backup)
+        } else { [IO.File]::Move($temp,$link) }
+        Write-Host '  [OK] Kalıcı masaüstü kısayolu hazır.' -ForegroundColor Green
+        exit 0
+    } catch { Write-Error $_; exit 1 }
+}
+if ($ActivePayload -and (-not $Auto -or $AutoElevated)) { exit 2 }
+function Request-StandbyMaintenance {
+    param([string]$TrustedScript)
+    # Only the retained, user-launched entry point can offer this explicit action.
+    # The downloaded active payload cannot call the elevated path.
+    try {
+        if (Test-Admin) { Write-Host '  [i] Bakım için --clean seçeneğini açıkça başlatın.' -ForegroundColor Gray; return 0 }
+        if (-not (Test-AutoStandby (Get-RAMInfo))) { return 0 }
+        if ([Console]::IsInputRedirected) { return 0 }
+        Write-Host '  [i] Bekleme belleği bakımı denenebilir; Windows izni gerekir.' -ForegroundColor Cyan
+        $answer=Read-Host '  Bakım yapılsın mı? [E/H]'
+        if ($answer -notmatch '^(e|evet)$') { return 0 }
+        Assert-NoReparseFile $TrustedScript
+        $argsLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $TrustedScript + '" -AutoElevated'
+        $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $argsLine -Verb RunAs -WindowStyle Normal -Wait -PassThru -ErrorAction Stop
+        return $child.ExitCode
+    } catch {
+        Write-Host '  [!] Windows izni verilmedi veya bakım başlatılamadı.' -ForegroundColor Yellow
+        return 1
+    }
+}
+
+if ($Auto -or $AutoElevated) {
+    if (($Auto -and $AutoElevated) -or $CheckUpdate -or $InstallUpdate -or $Analyze -or $Silent -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) {
+        Write-Error 'Automatic mode cannot be combined with other modes.'
+        exit 2
+    }
+    if ($DryRun) { Write-Output 'DRY RUN: Classic automatic analysis; conditional standby only (no UAC, network or changes)'; exit 0 }
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    if ($AutoElevated) {
+        if (-not (Test-Admin) -or $ActivePayload) { Write-Error 'Administrator required.'; exit 1 }
+        Write-ClassicHeader
+        $ok = Invoke-AutoStandby
+        Start-Sleep -Seconds 3
+        if ($ok) { exit 0 } else { exit 1 }
+    }
+    if (-not (Test-Admin) -and -not $ActivePayload) {
+        try {
+            $active=Get-ActivePackage (Get-ManagedRoot)
+            if ($active -and ([version]$active.Tag.Substring(1)) -gt [version]$Version) {
+                $childArgs=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$active.Script,'-Auto','-ActivePayload')
+                if ($SkipUpdate) { $childArgs+='-SkipUpdate' }
+                & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @childArgs
+                $code=$LASTEXITCODE
+                if ($code -eq 0) { $code=Request-StandbyMaintenance $PSCommandPath }
+                Start-Sleep -Seconds 3
+                exit $code
+            }
+        } catch { Write-Host '  [!] Önceki başlatıcı kullanılacak; sürüm doğrulanamadı.' -ForegroundColor Yellow }
+    }
+    Write-ClassicHeader
+    if (-not $SkipUpdate) {
+        Write-Host '  [*] Sürüm denetimi yapılıyor...' -ForegroundColor Cyan
+        try { Invoke-AutomaticUpdate (Get-ManagedRoot) } catch { Write-Host '  [i] Güncelleme dizini doğrulanamadı.' -ForegroundColor Yellow }
+    }
+    $info = Get-RAMInfo
+    Write-AutoSummary $info
+    if (-not (Test-AutoStandby $info)) {
+        Write-Host '  [i] Ek bellek bakımı yapılmadı.' -ForegroundColor DarkGray
+        if ($null -ne $info -and $info.State -eq 'High') { Write-Host '  Kullanmadığınız programları kapatıp tekrar ölçün.' -ForegroundColor Gray }
+        if (-not $ActivePayload) { Start-Sleep -Seconds 3 }
+        exit 0
+    }
+    if ($ActivePayload) { exit 0 }
+    $code=Request-StandbyMaintenance $PSCommandPath
+    Start-Sleep -Seconds 3
+    exit $code
+}
 if ($CheckUpdate -or $InstallUpdate) {
     if (($CheckUpdate -and $InstallUpdate) -or $Analyze -or $Silent -or $SkipUpdate -or $NoMemory -or $EmptyWorkingSets -or $FlushModified -or $PreviewTemp -or $CleanTemp -or $FlushDns -or $ClearClipboard) {
         Write-Error 'Update cannot be combined with analysis or maintenance options.'
@@ -556,6 +901,7 @@ if ($CheckUpdate -or $InstallUpdate) {
     }
     if ($DryRun) { Write-Output 'DRY RUN: Verified update (no changes)'; exit 0 }
     [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    Write-ClassicHeader
     if ($CheckUpdate) { if (Invoke-UpdateNotice) { exit 0 } else { exit 1 } }
     try { Invoke-ManagedUpdate; exit 0 } catch { Write-Host "  [!] $($_.Exception.Message)" -ForegroundColor Yellow; exit 1 }
 }
@@ -566,6 +912,7 @@ if ($Analyze) {
     }
     if ($DryRun) { Write-Output 'DRY RUN: Analysis (read-only)'; exit 0 }
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    Write-ClassicHeader
     Write-MemoryAnalysis (Get-RAMInfo)
     exit 0
 }
@@ -585,31 +932,7 @@ if ($CleanTemp -and (Test-Admin)) {
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-if (-not $Silent) {
-    try {
-        $Host.UI.RawUI.BackgroundColor = 'Black'
-        $Host.UI.RawUI.ForegroundColor = 'White'
-        $Host.UI.RawUI.WindowTitle = "RAMCleaner v$Version"
-        Add-Type -TypeDefinition $sourceFont -ErrorAction Stop
-        [ConsoleFontManager]::SetBalancedFont()
-        [ConsoleFontManager]::DisableQuickEdit()
-        Clear-Host
-    } catch {}
-    Write-Host ""
-    Write-Host "  ██████╗   █████╗  ███╗   ███╗     ██████╗ ██╗     ███████╗  █████╗  ███╗   ██╗ ███████╗ ██████╗ " -ForegroundColor Cyan
-    Write-Host "  ██╔══██╗ ██╔══██╗ ████╗ ████║    ██╔════╝ ██║     ██╔════╝ ██╔══██╗ ████╗  ██║ ██╔════╝ ██╔══██╗" -ForegroundColor Cyan
-    Write-Host "  ██████╔╝ ███████║ ██╔████╔██║    ██║      ██║     █████╗   ███████║ ██╔██╗ ██║ █████╗   ██████╔╝" -ForegroundColor Cyan
-    Write-Host "  ██╔══██╗ ██╔══██╗ ██║╚██╔╝██║    ██║      ██║     ██╔══╝   ██╔══██╗ ██║╚██╗██║ ██╔══╝   ██╔══██╗" -ForegroundColor Cyan
-    Write-Host "  ██║  ██║ ██║  ██║ ██║ ╚═╝ ██║    ╚██████╗ ███████╗███████╗ ██║  ██║ ██║ ╚████║ ███████╗ ██║  ██║" -ForegroundColor Cyan
-    Write-Host "  ╚═╝  ╚═╝ ╚═╝  ╚═╝ ╚═╝     ╚═╝     ╚═════╝ ╚══════╝╚══════╝ ╚═╝  ╚═╝ ╚═╝  ╚═══╝ ╚══════╝ ╚═╝  ╚═╝" -ForegroundColor Cyan
-    Write-Host ""
-    Write-Host "         B E L L E K   B A K I M I" -ForegroundColor Yellow
-    Write-Host "                                   v$Version" -ForegroundColor DarkGray
-    Write-Host ""
-    Write-Host "  [i] Barış Berke Çetin 2026  |  github.com/brsbrkctn" -ForegroundColor DarkGray
-    Write-Host "  ─────────────────────────────────────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
-    Write-Host ""
-}
+if (-not $Silent) { Write-ClassicHeader }
 
 if (-not $Silent -and -not $SkipUpdate) { [void](Invoke-UpdateNotice) }
 $ramBefore = Get-RAMInfo

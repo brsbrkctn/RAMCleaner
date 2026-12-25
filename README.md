@@ -4,15 +4,15 @@ Windows 10 ve 11 için sıfır bağımlılıkla çalışan açık kaynaklı bell
 
 ## Kullanım
 
-**v1.7.0**: Çift tıklama varsayılan olarak salt okunur bellek analizini açar. Standby List temizliği ayrı bir seçimdir. DNS, pano, geçici dosyalar, çalışma kümeleri ve Modified List kendiliğinden değiştirilmez. Başarı, Windows'un işlemi kabul ettiğini ifade eder; daha yüksek FPS veya sistem hızını garanti etmez. Windows normalde bekleme belleğini gerektiğinde yeniden kullanır; temizlemek önbellek isabetlerini azaltabilir. Sorununuz yoksa düzenli bellek temizliği gerekli değildir.
+**v1.7.1**: Çift tıklama klasik RAM CLEANER ekranı, otomatik sürüm denetimi ve kısa bellek analizini açar. Yalnızca doğrulanmış yüksek fiziksel bellek baskısı ve anlamlı bekleme belleği birlikte varsa tek bir açık kullanıcı onayı ve Windows izniyle Standby List bakımı denenebilir; normal veya eksik ölçümlerde ve yalnız commit baskısında atlanır. DNS, pano, geçici dosyalar, çalışma kümeleri ve Modified List kendiliğinden değiştirilmez. Başarı, Windows'un işlemi kabul ettiğini ifade eder; daha yüksek FPS veya sistem hızını garanti etmez. Windows normalde bekleme belleğini gerektiğinde yeniden kullanır; temizlemek önbellek isabetlerini azaltabilir. Sorununuz yoksa düzenli bellek temizliği gerekli değildir.
 
-- Kararlı paketleri [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin ve ZIP dosyasını çıkarın. v1.7.0 paketi GitHub Releases üzerinden sunulur. Eski sürümden geçerken yeni ZIP dosyasını ayrı bir klasöre çıkarın.
-- `RAM_Temizle.bat`: yönetici izni olmadan analiz açar. 1 ile çıkış, 2 ile isteğe bağlı Standby bakımı, 3 ile güvenli güncelleme.
-- `CreateDesktopShortcut.bat`: yönetici izni zorunlu olmayan masaüstü kısayolu oluşturur; önceki kısayolları yenilemek için tekrar çalıştırın.
+- Kararlı paketleri [GitHub Releases](https://github.com/brsbrkctn/RAMCleaner/releases) sayfasından indirin ve ZIP dosyasını çıkarın. v1.7.1 paketi GitHub Releases üzerinden sunulur. Eski sürümden geçerken yeni ZIP dosyasını ayrı bir klasöre çıkarın.
+- `RAM_Temizle.bat`: otomatik denetim ve analiz başlatır; gereksiz bakım yapmaz. Menü seçimi gerekmez.
+- `CreateDesktopShortcut.bat`: normal yetkiyle doğrulanmış kalıcı masaüstü kısayolu oluşturur. Eski sürümden geçişte bir kez çalıştırın; önceki kısayol yedeği korunur.
 - `RAM_Temizle.bat --analyze`: yalnızca analiz; çıkış seçimi beklemez.
 - `RAM_Temizle.bat --clean`: açıkça Standby bakımını seçer; yönetici izni isteyebilir.
 - `RAM_Temizle.bat --silent`: Standby List işlemi ve kısa masaüstü bildirimi.
-- `RAM_Temizle.bat --dry-run`: analiz planı; `--clean --dry-run` veya `--silent --dry-run` bakım planını UAC, ağ isteği ya da temizlik olmadan gösterir.
+- `RAM_Temizle.bat --dry-run`: otomatik analiz ve koşullu bakım planı; `--clean --dry-run` veya `--silent --dry-run` bakım planını UAC, ağ isteği ya da temizlik olmadan gösterir.
 - `OtoTemizle_Kur.bat`: mevcut görev varsa yeniler, yalnızca görevi oluşturan yönetici kullanıcının oturumu açıldığında Standby işlemi yapar. Kaldırmak için `OtoTemizle_Kaldir.bat`. Eski kurulumları güncel dosyalarla yeniden kurun. Görevin Son Çalıştırma Sonucu alanı 0 (başarı), 1 (işlem hatası), 2 (geçersiz seçenek) kodlarını gösterir. Görev oluşturma gerçek bellek temizliğinin başarılı olduğunu garanti etmez; dosyalar taşınırsa görevi yeniden kurun. Güvendiğiniz ayrı bir klasörden çalıştırın; yönetici yetkili görev o klasördeki betiği çalıştırır.
 
 ### Bellek analizi
@@ -21,13 +21,15 @@ Analiz, Windows'un kullanılabilir fiziksel belleğini (geri kazanılabilir önb
 
 ### Güvenli güncelleme
 
-Güncelleme için normal (yönetici olmayan) pencere kullanın. Resmî GitHub Releases kararlı sürüm metadata'sı, beklenen sürüm ZIP'i ve hizmetin bildirdiği SHA-256 doğrulanır. Sürüm, dosya listesi, boyut ve güvenli yollar denetlenir. Yeni paket `%LOCALAPPDATA%\RAMCleaner\versions\vX.Y.Z` altında geçici klasöre hazırlanır ve başarılı olunca tek dizin taşıma ile kullanıma hazır hale gelir. Mevcut sürüm/yerel değişiklikler korunur; başarısız kurulum etkinleştirilmez. Yeni klasördeki `RAM_Temizle.bat` dosyasını elle açabilirsiniz. Önceki sürümü kullanmak geri dönüş için yeterlidir. Ana daldan ham dosya indirme, ZIP üstüne yazma, yönetici yetkisiyle indirme ve otomatik çalıştırma yoktur. Doğrulama hatasında indirme/kurulum durur. 403/hız sınırı, bağlantı ve sunucu sorunları ayrı gösterilir. Bu kontrol GitHub hesabına veya API anahtarına ihtiyaç duymaz.
+Normal yetkili açılışta resmî GitHub Releases kararlı sürüm metadata'sı ve beklenen ZIP'in SHA-256 değeri doğrulanır. Sürüm, sekiz dosyalık liste, boyut ve güvenli yollar denetlenir. Paket, LocalAppData altında RAMCleaner/versions/vX.Y.Z klasörüne hazırlanır, dosya hashleri tekrar doğrulanır ve etkin sürüm kaydı atomik değiştirilir. Başarısız kurulum mevcut sürümü değiştirmez. İndirilen kod aynı açılışta çalıştırılmaz; sonraki normal açılışta doğrulanmış etkin sürüm kullanılır. Önceki sürüm ve etkin kayıt korunur. Bozuk etkin kayıt veya dosya tespit edilirse önceki doğrulanmış kayıt ya da mevcut başlatıcı kullanılır. Hiçbir indirme yönetici yetkisiyle yapılmaz.
 
-Analiz ayrıca RAM modüllerinin kapasite, tür ve yapılandırılan hız bilgisini, en yüksek özel bellekli üç işlem grubunu salt okunur gösterir; özel bellek fiziksel RAM değildir. Sistem ayarı veya süreç sonlandırma yapılmaz.
+Eski 1.6 sürümü yalnızca güncelleme bildirir; 1.7.0 sürümü de yeni paketi ayrı klasöre kurar fakat kendi kısayolunu yönlendirmez. İlk kez 1.7.1 paketini doğrulayıp açtıktan sonra CreateDesktopShortcut.bat aracını bir kez çalıştırın. Bu araç resmî paketten doğrulanmış kalıcı başlatıcıyı RAMCleaner/launcher altında kurar. Bundan sonra aynı kısayol sonraki kararlı sürümlerde kullanılır; eski sürüm klasörleri ve önceki kısayol yedeği korunur. İnternet yoksa mevcut sürüm çalışır. Ana daldan ham dosya indirme veya kurulu dosyaların üstüne yazma yapılmaz.
+
+Ayrıntılı analiz ayrıca RAM modüllerinin kapasite, tür ve yapılandırılan hız bilgisini, en yüksek özel bellekli üç işlem grubunu salt okunur gösterir; özel bellek fiziksel RAM değildir. Sistem ayarı veya süreç sonlandırma yapılmaz.
 
 ### Gelişmiş seçenekler
 
-Komutları betiğin klasöründeki Windows PowerShell 5.1 üzerinden çalıştırın. PowerShell betiğinin doğrudan, parametresiz çalıştırılması önceki Standby bakım davranışını korur; analiz için -Analyze seçin. Bellek işlemleri yönetici izni gerektirir. `-SkipUpdate` çevrimiçi sürüm bildirimini kapatır. Güncelleme denetimi yeni sürümü bildirir. Menüde 3 veya `--check-update` ile kontrol, `--install-update` ile açıkça onaylanan indirme ve doğrulama yapılır. Yeni sürüm ayrı bir klasöre kurulur; önceki dosyalar veya kısayollar değişmez, yeni kod otomatik çalışmaz.
+Komutları betiğin klasöründeki Windows PowerShell 5.1 üzerinden çalıştırın. PowerShell betiğinin doğrudan, parametresiz çalıştırılması önceki Standby bakım davranışını korur; analiz için -Analyze seçin. Bellek işlemleri yönetici izni gerektirir. `-SkipUpdate` çevrimiçi sürüm bildirimini kapatır. Güncelleme denetimi yeni sürümü bildirir. Otomatik açılış veya `--check-update` ile kontrol, `--install-update` ile açıkça onaylanan indirme ve doğrulama yapılır. Yeni sürüm ayrı bir klasöre kurulur; önceki dosyalar korunur, doğrulanmış yeni sürüm sonraki normal açılışta kullanılır.
 
 ```powershell
 # Önerili, salt okunur analiz; yönetici gerekmez
