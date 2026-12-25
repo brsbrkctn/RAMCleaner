@@ -5,6 +5,7 @@ set "RAMCLEANER_SCRIPT=%~dp0ClearMemory.ps1"
 set "RAMCLEANER_MODE="
 set "RAMCLEANER_ELEVATED=0"
 set "RAMCLEANER_DRY=0"
+set "RAMCLEANER_CLASSIC="
 
 :parse
 if "%~1"=="" goto :parsed
@@ -14,6 +15,18 @@ if /i "%~1"=="--elevated" (
 )
 if /i "%~1"=="--dry-run" (
     set "RAMCLEANER_DRY=1"
+    goto :next
+)
+if /i "%~1"=="--classic" (
+    if defined RAMCLEANER_MODE goto :invalid
+    set "RAMCLEANER_MODE=Auto"
+    set "RAMCLEANER_CLASSIC=-ClassicConsent"
+    goto :next
+)
+if /i "%~1"=="--deep" (
+    if defined RAMCLEANER_MODE goto :invalid
+    set "RAMCLEANER_MODE=Auto"
+    set "RAMCLEANER_CLASSIC=-DeepClean"
     goto :next
 )
 if defined RAMCLEANER_MODE goto :invalid
@@ -57,10 +70,10 @@ exit /b %errorlevel%
 
 :auto
 if "%RAMCLEANER_DRY%"=="1" goto :autodry
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Auto
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Auto %RAMCLEANER_CLASSIC%
 exit /b %errorlevel%
 :autodry
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Auto -DryRun
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Auto %RAMCLEANER_CLASSIC% -DryRun
 exit /b %errorlevel%
 
 :analysis
@@ -85,5 +98,5 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -%
 exit /b %errorlevel%
 
 :invalid
-echo Invalid options. Use --analyze, --clean, --silent, --check-update or --install-update; optionally --dry-run.
+echo Invalid options. Use --classic, --deep, --analyze, --clean, --silent, --check-update or --install-update; optionally --dry-run.
 exit /b 2
