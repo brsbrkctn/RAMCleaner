@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - planned 1.7.0
+## [1.7.0] - 2026-12-25
+
+- Added an explicit non-elevated managed update flow with official stable release metadata, SHA-256 and manifest/version checks, bounded network requests/retries, independent failure reporting and side-by-side staged install. Existing installations and shortcuts remain unchanged; downloaded code is never automatically executed.
+- Added read-only RAM module capacity/type/configured speed and top private-memory process groups, with missing-data fallback. No deep-clean or OS tuning changes.
+- Added mocked update metadata, network, checksum, malicious archive, staging failure and no-overwrite tests.
 
 - Added a read-only memory analysis screen with available physical RAM, commit usage/limit, conservative snapshot pressure indicators and explicit advice. Missing telemetry is reported without claiming a healthy state.
 - Double-click defaults to analysis without elevation; exit is the first option and standby maintenance is opt-in. Silent scheduling remains unchanged. Desktop shortcut no longer forces elevation.

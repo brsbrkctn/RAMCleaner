@@ -23,6 +23,14 @@ if /i "%~1"=="--analyze" (
     set "RAMCLEANER_MODE=Analyze"
     goto :next
 )
+if /i "%~1"=="--check-update" (
+    set "RAMCLEANER_MODE=CheckUpdate"
+    goto :next
+)
+if /i "%~1"=="--install-update" (
+    set "RAMCLEANER_MODE=InstallUpdate"
+    goto :next
+)
 if /i "%~1"=="--clean" (
     set "RAMCLEANER_MODE=Clean"
     goto :next
@@ -40,6 +48,8 @@ goto :parse
 :parsed
 if not defined RAMCLEANER_MODE set "RAMCLEANER_MODE=Analyze"
 if /i "%RAMCLEANER_MODE%"=="Analyze" goto :analysis
+if /i "%RAMCLEANER_MODE%"=="CheckUpdate" goto :update
+if /i "%RAMCLEANER_MODE%"=="InstallUpdate" goto :update
 if /i "%RAMCLEANER_MODE%"=="Silent" (set "RAMCLEANER_MODE=-Silent") else (set "RAMCLEANER_MODE=")
 if "%RAMCLEANER_DRY%"=="1" goto :dry
 
@@ -51,7 +61,11 @@ if "%RAMCLEANER_DRY%"=="1" goto :analysisdry
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -Analyze
 set "RAMCLEANER_RESULT=%errorlevel%"
 if not "%RAMCLEANER_PAUSE%"=="1" exit /b %RAMCLEANER_RESULT%
-choice /C 12 /N /M "1 - Cikis   2 - Istege bagli Standby temizligi (yonetici izni): "
+choice /C 123 /N /M "1 - Cikis   2 - Standby temizligi   3 - Guvenli guncelleme: "
+if "%errorlevel%"=="3" (
+    set "RAMCLEANER_MODE=CheckUpdate"
+    goto :update_menu
+)
 if "%errorlevel%"=="2" (
     set "RAMCLEANER_MODE=Clean"
     set "RAMCLEANER_PAUSE=0"
@@ -67,6 +81,26 @@ exit /b %errorlevel%
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -DryRun %RAMCLEANER_MODE%
 exit /b %errorlevel%
 
+:update_menu
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -CheckUpdate
+set "RAMCLEANER_RESULT=%errorlevel%"
+if not "%RAMCLEANER_RESULT%"=="0" goto :update_done
+choice /C 12 /N /M "1 - Cikis   2 - Yeni surumu ayri klasore indir (varsa): "
+if not "%errorlevel%"=="2" goto :update_done
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -InstallUpdate
+set "RAMCLEANER_RESULT=%errorlevel%"
+:update_done
+pause
+exit /b %RAMCLEANER_RESULT%
+
+:update
+if "%RAMCLEANER_DRY%"=="1" goto :updatedry
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -%RAMCLEANER_MODE%
+exit /b %errorlevel%
+:updatedry
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%RAMCLEANER_SCRIPT%" -%RAMCLEANER_MODE% -DryRun
+exit /b %errorlevel%
+
 :invalid
-echo Invalid options. Use --analyze, --clean or --silent; optionally --dry-run.
+echo Invalid options. Use --analyze, --clean, --silent, --check-update or --install-update; optionally --dry-run.
 exit /b 2
